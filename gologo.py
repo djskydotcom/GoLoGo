@@ -1,18 +1,307 @@
-import sys, random, os, math, json, base64
+import sys, random, os, math, json, base64, hashlib, tempfile, threading, uuid, io
 from pathlib import Path
 from dataclasses import dataclass
-from PySide6.QtCore import Qt, Signal, QRectF, QPointF, QSize, QTimer, QByteArray, QBuffer, QIODevice
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QTransform, QBrush, QPen, QLinearGradient, QPixmap, QImage
+from functools import lru_cache
+from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPointF, QSize, QTimer, QByteArray, QBuffer, QIODevice, QThread, QStandardPaths, QSettings, QMimeData, QLockFile
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QTransform, QBrush, QPen, QLinearGradient, QPixmap, QImage, QShortcut, QKeySequence
 from PySide6.QtSvg import QSvgGenerator
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QLabel,QPushButton,QLineEdit,QComboBox,QScrollArea,QVBoxLayout,QHBoxLayout,QGridLayout,QSplitter,QSlider,QColorDialog,QGraphicsView,QGraphicsScene,QGraphicsTextItem,QGraphicsItem,QToolButton,QDialog,QListWidget,QListWidgetItem,QFileDialog,QSpinBox,QCheckBox,QMessageBox,QSizePolicy)
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QLabel,QPushButton,QLineEdit,QComboBox,QScrollArea,QVBoxLayout,QHBoxLayout,QGridLayout,QSplitter,QSlider,QColorDialog,QGraphicsView,QGraphicsScene,QGraphicsTextItem,QGraphicsItem,QToolButton,QDialog,QListWidget,QListWidgetItem,QFileDialog,QSpinBox,QCheckBox,QMessageBox,QSizePolicy,QInputDialog,QProgressDialog)
 
+APP_VERSION='0.0.8'
 BG='#141311'; PANEL='#1c1a17'; PANEL2='#25211c'; INK='#e9e1d1'; MUTED='#958c7d'; AMBER='#f3a62a'; CYAN='#70d7d1'
 RETRO=['#287f9c','#d94b3d','#e37727','#e7b63a']
+OBJECT_MIME='application/x-gologo-object'
+SHORTCUT_KEYS=[
+    ('Ctrl+Z','Undo','undo'),('Ctrl+Y','Redo','redo'),
+    ('Ctrl+S','Save project','save_project'),('Ctrl+Shift+S','Save project as','save_project_as'),
+    ('Ctrl+O','Open project','open_project'),('Delete','Delete active object','delete_object'),
+    ('Ctrl+C','Copy selected objects','copy_to_clipboard'),('Ctrl+V','Paste objects','paste_from_clipboard'),
+]
+MOUSE_SHORTCUTS=[
+    ('Wheel','Zoom view'),('Ctrl+wheel','Scale active object'),
+    ('Left drag','Move selection'),('Shift+left drag','Move on one axis'),
+    ('Right drag','Rotate selection'),('Ctrl+right drag','Skew selection'),
+    ('Alt+left drag','3D plane turn'),('Alt+right drag','Quad warp'),
+    ('Ctrl+Alt+right drag','Extrude active text'),('Ctrl+Alt+Shift+right drag','Extrusion taper'),
+    ('Middle click','Reset active transform'),('Double-click artwork','Select object'),
+    ('Ctrl+click object stack','Add or remove from selection'),
+    ('Click or drag minimap','Pan the view'),
+]
+EFFECT_PRESET_FIELDS=(
+    'fill1','fill2','gradient','angle','face_surface','material',
+    'outline','outline_color','shadow','shadow_color','glow','glow_color',
+    'echo','echo_dist','echo1','echo2','echo_colorway',
+    'bevel','bevel_style','bevel_highlight','bevel_shadow','bevel_softness',
+    'gloss','gloss_size','gloss_strength','gloss_profile',
+    'drips','drip_color','drip_amount','drip_length','drip_width','drip_variation','drip_roundness',
+    'ice','ice_color','ice_amount','ice_length','ice_width','ice_cluster',
+    'snow','snow_color','snow_coverage','snow_depth','snow_lumpiness','snow_overhang',
+    'fire','electric','smoke','glass','balloon','edge_seed',
+    'extrude_depth','extrude_angle','extrude_shade','extrude_outline','extrude_taper',
+    'extrude_contrast','extrude_opacity','extrude_rear_outline','extrude_rear_width',
+    'extrude_surface','extrude_gradient_dir','extrude_color','extrude_color2',
+    'extrude_texture','extrude_texture_dir','extrude_texture_spacing',
+    'extrude_texture_strength','extrude_texture_color','extrude_outline_color',
+)
+STARTER_EFFECT_PRESETS={
+    'NEON GLOW':dict(face_surface='GRADIENT',fill1='#ff4cc9',fill2='#56dfff',angle=30,glow=10,glow_color='#3bdaff',outline=2,outline_color='#ffffff',shadow=5),
+    'BLAZING':dict(face_surface='GRADIENT',fill1='#fff16b',fill2='#f04a16',angle=90,fire=80,smoke=35,shadow=4),
+    'FROZEN':dict(face_surface='GRADIENT',fill1='#f2ffff',fill2='#70c9ed',angle=90,ice=45,snow=40,bevel=4,gloss=45),
+    'PARTY BALLOON':dict(face_surface='GRADIENT',fill1='#ff6caa',fill2='#ffb4e1',angle=90,balloon=80,gloss=85,gloss_profile='LATEX',bevel=5,bevel_softness=85),
+}
+
+def pack_project_assets(data):
+    assets={}; image_ids={}
+    for state in data['objects']:
+        model=state['model']
+        if model.get('object_type')=='image':
+            raw=model.pop('image_data')
+            key=image_ids.get(raw)
+            if key is None:
+                key=hashlib.sha256(raw.encode('ascii')).hexdigest(); image_ids[raw]=key
+            assets[key]=raw
+            model['image_ref']=key
+    data['assets']=assets
+    data['version']='0.0.14'
+    return data
+
+def unpack_project_assets(data):
+    assets=data.get('assets',{})
+    if not isinstance(assets,dict): raise ValueError('Project image assets are invalid.')
+    states=data.get('objects')
+    if not isinstance(states,list): return data
+    unpacked=dict(data); unpacked['objects']=[]; images={}
+    for state in states:
+        if not isinstance(state,dict): raise ValueError('Project object is invalid.')
+        state=dict(state); model=state.get('model',{})
+        if not isinstance(model,dict): raise ValueError('Project object model is invalid.')
+        model=dict(model)
+        if 'image_ref' in model:
+            key=model.pop('image_ref')
+            if not isinstance(key,str) or key not in assets or not isinstance(assets[key],str):
+                raise ValueError('Project image asset is missing.')
+            raw=assets[key]; model['image_data']=images.setdefault(raw,raw)
+        elif isinstance(model.get('image_data'),str):
+            raw=model['image_data']; model['image_data']=images.setdefault(raw,raw)
+        state['model']=model; unpacked['objects'].append(state)
+    return unpacked
+
+def atomic_write(target,payload):
+    target=Path(target); temp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',newline='\n',dir=str(target.parent),prefix=target.name+'.',suffix='.tmp',delete=False) as handle:
+            temp=Path(handle.name); handle.write(payload); handle.flush(); os.fsync(handle.fileno())
+        os.replace(temp,target); temp=None
+    finally:
+        if temp is not None and temp.exists(): temp.unlink()
+
+class ExportCancelled(Exception):
+    pass
+
+def alpha_bounds(image,cancel=None):
+    rgba=image.convertToFormat(QImage.Format_RGBA8888)
+    w,h=rgba.width(),rgba.height(); stride=rgba.bytesPerLine(); bits=memoryview(rgba.constBits()).cast('B')
+    left=w; top=h; right=-1; bottom=-1
+    for y in range(h):
+        if cancel is not None and cancel.is_set(): raise ExportCancelled()
+        alpha=bytes(bits[y*stride:y*stride+w*4])[3::4]
+        content=alpha.strip(b'\0')
+        if not content:continue
+        top=min(top,y); bottom=y
+        left=min(left,len(alpha)-len(alpha.lstrip(b'\0')))
+        right=max(right,len(alpha.rstrip(b'\0'))-1)
+    return left,top,right,bottom
+
+def prepare_export_image(image,trim,cancel=None):
+    left,top,right,bottom=alpha_bounds(image,cancel)
+    if right<left or bottom<top:
+        raise ValueError('The export render was transparent. Try RESET VIEW, then export again.')
+    if trim:
+        w,h=image.width(),image.height(); pad=max(2,round(min(w,h)*.006))
+        left=max(0,left-pad); top=max(0,top-pad); right=min(w-1,right+pad); bottom=min(h-1,bottom+pad)
+        image=image.copy(left,top,right-left+1,bottom-top+1)
+    return image
+
+def qimage_to_pil(image):
+    from PIL import Image
+    rgba=image.convertToFormat(QImage.Format_RGBA8888)
+    return Image.frombytes('RGBA',(rgba.width(),rgba.height()),bytes(rgba.constBits()),'raw','RGBA',rgba.bytesPerLine())
+
+def write_layered_psd(handle,layers,canvas_size,trim,cancel):
+    try:
+        from psd_tools import PSDImage
+    except ModuleNotFoundError as exc:
+        if exc.name=='psd_tools':raise RuntimeError('PSD export requires Python 3.11 or newer and psd-tools 1.29 or newer.') from exc
+        raise
+    width,height=canvas_size.width(),canvas_size.height(); content=QRect()
+    for _,_,image,x,y in layers:
+        left,top,right,bottom=alpha_bounds(image,cancel)
+        if right>=left and bottom>=top:
+            bounds=QRect(x+left,y+top,right-left+1,bottom-top+1)
+            content=bounds if content.isNull() else content.united(bounds)
+    if content.isNull():raise ValueError('The export render was transparent. Try RESET VIEW, then export again.')
+    if trim:
+        pad=max(2,round(min(width,height)*.006))
+        crop=content.adjusted(-pad,-pad,pad,pad).intersected(QRect(0,0,width,height))
+    else:crop=QRect(0,0,width,height)
+    merged=QImage(crop.width(),crop.height(),QImage.Format_ARGB32_Premultiplied)
+    if merged.isNull():raise MemoryError('Could not allocate the PSD composite.')
+    merged.fill(Qt.transparent); clipped=[]
+    painter=QPainter(merged)
+    try:
+        for name,visible,image,x,y in layers:
+            if cancel.is_set():raise ExportCancelled()
+            intersection=QRect(x,y,image.width(),image.height()).intersected(crop)
+            if intersection.isEmpty():
+                part=QImage(1,1,QImage.Format_ARGB32_Premultiplied); part.fill(Qt.transparent); left=top=0
+            else:
+                part=image.copy(intersection.x()-x,intersection.y()-y,intersection.width(),intersection.height())
+                left=intersection.x()-crop.x(); top=intersection.y()-crop.y()
+            clipped.append((name,visible,part,left,top))
+            if visible:painter.drawImage(left,top,part)
+    finally:painter.end()
+    psd=PSDImage.frompil(qimage_to_pil(merged))
+    for name,visible,image,left,top in clipped:
+        if cancel.is_set():raise ExportCancelled()
+        if len(name)>255:raise ValueError('A layer name exceeds Photoshop’s 255-character limit.')
+        layer=psd.create_pixel_layer(qimage_to_pil(image),name=name,left=left,top=top)
+        layer.visible=visible
+    if cancel.is_set():raise ExportCancelled()
+    if not hasattr(psd,'low_level'):raise RuntimeError('PSD export requires psd-tools 1.29 or newer.')
+    # Preserve the Qt-rendered composite instead of recompositing with psd-tools.
+    psd.low_level.write(handle)
+    return crop.width(),crop.height()
+
+class ExportWorker(QThread):
+    result=Signal(str,str,int,int,float)
+    def __init__(self,image,path,kind,trim,factor,parent=None,layers=None,canvas_size=None,background=None):
+        super().__init__(parent); self.image=image; self.path=path; self.kind=kind; self.trim=trim; self.factor=factor; self.layers=layers; self.canvas_size=canvas_size; self.background=background or QColor('white'); self.cancel_event=threading.Event()
+    def cancel(self):
+        self.cancel_event.set()
+    def run(self):
+        temp=None
+        try:
+            target=Path(self.path)
+            with tempfile.NamedTemporaryFile(mode='wb',dir=str(target.parent),prefix=target.name+'.',suffix='.tmp',delete=False) as handle:
+                temp=Path(handle.name)
+                if self.kind=='PSD':
+                    w,h=write_layered_psd(handle,self.layers,self.canvas_size,self.trim,self.cancel_event)
+                else:
+                    image=prepare_export_image(self.image,self.trim,self.cancel_event)
+                    if self.kind=='JPEG':
+                        opaque=QImage(image.size(),QImage.Format_RGB32); opaque.fill(self.background)
+                        painter=QPainter(opaque); painter.drawImage(0,0,image); painter.end(); image=opaque
+                    data=QByteArray(); buffer=QBuffer(data)
+                    fmt='JPEG' if self.kind=='JPEG' else 'PNG'
+                    if not buffer.open(QIODevice.WriteOnly) or not image.save(buffer,fmt,95 if fmt=='JPEG' else -1):
+                        raise OSError('Could not encode the export image.')
+                    buffer.close()
+                    if self.cancel_event.is_set(): raise ExportCancelled()
+                    w=image.width(); h=image.height()
+                    if self.kind=='SVG':
+                        encoded=bytes(data.toBase64()).decode('ascii')
+                        payload=(f'<?xml version="1.0" encoding="UTF-8"?>\n'
+                                 f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
+                                 f'<title>Go!LoGo flattened export</title>\n<image width="{w}" height="{h}" xlink:href="data:image/png;base64,{encoded}"/>\n</svg>\n').encode('utf-8')
+                    else: payload=bytes(data)
+                    handle.write(payload)
+                handle.flush(); os.fsync(handle.fileno())
+            if self.cancel_event.is_set(): raise ExportCancelled()
+            os.replace(temp,target); temp=None
+            result=('ok','',w,h,self.factor)
+        except ExportCancelled:
+            result=('cancelled','',0,0,self.factor)
+        except Exception as exc:
+            result=('error',str(exc),0,0,self.factor)
+        finally:
+            if temp is not None:
+                try: temp.unlink(missing_ok=True)
+                except OSError as exc: result=('error',f'Could not remove temporary export: {exc}',0,0,self.factor)
+        self.result.emit(*result)
+
+def read_psd_layers(path,cancel):
+    if cancel.is_set():raise ExportCancelled()
+    try:
+        from psd_tools import PSDImage
+        from psd_tools.constants import BlendMode, ColorMode
+    except ModuleNotFoundError as exc:
+        if exc.name=='psd_tools':raise RuntimeError('PSD import requires Python 3.11 or newer and psd-tools 1.29 or newer.') from exc
+        raise
+    psd=PSDImage.open(path,max_alloc_bytes=512*1024*1024)
+    if not hasattr(psd,'low_level'):raise RuntimeError('PSD import requires psd-tools 1.29 or newer.')
+    warnings=set(); layers=[]; total_pixels=0
+    if psd.color_mode!=ColorMode.RGB:warnings.add('Non-RGB color modes may lose transparency or color accuracy.')
+    if psd.depth!=8:warnings.add('Higher-bit-depth layers are converted to 8 bits per channel.')
+    def append_image(name,image,left,top,visible,opacity):
+        nonlocal total_pixels
+        if image is None:
+            warnings.add('Some layers have no raster pixels and were skipped.')
+            return
+        total_pixels+=image.width*image.height
+        if total_pixels>120_000_000:raise MemoryError('PSD layers are too large to import together.')
+        image=image.convert('RGBA')
+        if opacity<255:
+            alpha=image.getchannel('A').point(lambda value:(value*opacity+127)//255)
+            image.putalpha(alpha)
+        output=io.BytesIO(); image.save(output,format='PNG')
+        layers.append((name,visible,base64.b64encode(output.getvalue()).decode('ascii'),left,top,image.width,image.height))
+    def visit(group,prefix='',parent_opacity=255):
+        for layer in group:
+            if cancel.is_set():raise ExportCancelled()
+            name=(prefix+' / ' if prefix else '')+(layer.name or 'Layer')
+            if layer.has_mask() or layer.has_vector_mask():warnings.add('Layer and group masks are not applied.')
+            if layer.has_effects():warnings.add('Photoshop layer effects are not applied.')
+            if layer.clipping:warnings.add('Clipping masks are not applied.')
+            if layer.fill_opacity!=255:warnings.add('Fill opacity is not applied.')
+            opacity=(parent_opacity*layer.opacity+127)//255
+            if layer.is_group():
+                warnings.add('Layer groups are flattened into named layers.')
+                if layer.blend_mode not in (BlendMode.NORMAL,BlendMode.PASS_THROUGH):warnings.add('Unsupported blend modes are imported as normal.')
+                if layer.opacity!=255:warnings.add('Group opacity is approximated on each child layer.')
+                visit(layer,name,opacity)
+            else:
+                if layer.blend_mode!=BlendMode.NORMAL:warnings.add('Unsupported blend modes are imported as normal.')
+                if layer.width*layer.height>120_000_000-total_pixels:raise MemoryError('PSD layers are too large to import together.')
+                image=layer.topil()
+                append_image(name,image,layer.left,layer.top,layer.is_visible(),opacity)
+    if len(psd):visit(psd)
+    else:
+        warnings.add('The PSD has no separate layers; its merged image was imported.')
+        if psd.width*psd.height>120_000_000:raise MemoryError('The PSD image is too large to import.')
+        append_image(Path(path).stem,psd.topil(),0,0,True,255)
+    if cancel.is_set():raise ExportCancelled()
+    if not layers:raise ValueError('The PSD contains no importable raster layers.')
+    return layers,psd.size,sorted(warnings)
+
+class PSDImportWorker(QThread):
+    result=Signal(str,str,object,object,object)
+    def __init__(self,path,parent=None):
+        super().__init__(parent); self.path=path; self.cancel_event=threading.Event()
+    def cancel(self):
+        self.cancel_event.set()
+    def run(self):
+        try:
+            layers,size,warnings=read_psd_layers(self.path,self.cancel_event)
+            if self.cancel_event.is_set():raise ExportCancelled()
+            result=('ok','',layers,size,warnings)
+        except ExportCancelled:
+            result=('cancelled','',None,None,None)
+        except Exception as exc:
+            result=('error',str(exc),None,None,None)
+        self.result.emit(*result)
+
+@lru_cache(maxsize=8)
+def decode_project_pixmap(raw):
+    pixmap=QPixmap()
+    if isinstance(raw,str) and not pixmap.loadFromData(base64.b64decode(raw,validate=True)):
+        return QPixmap()
+    return pixmap
 
 @dataclass
 class Model:
     text:str='Go!LoGo'; family:str='Arial'; fill1:str='#f3a62a'; fill2:str='#70d7d1'; gradient:bool=False; angle:int=0
     outline:int=0; outline_color:str='#f3efe2'; shadow:int=0; shadow_color:str='#281811'; glow:int=0; glow_color:str='#20d6d0'; echo:int=0; echo_dist:int=7; echo1:str='#e8357a'; echo2:str='#f3a62a'; echo_colorway:bool=False; material:str='normal'; bevel:int=0
+    fire:int=0; electric:int=0; smoke:int=0; glass:int=0; balloon:int=0
 
 class LogoObject:
     # Phase 1 object bundle: one model plus all scene render components that belong to it.
@@ -27,7 +316,7 @@ class ImageItem(QGraphicsItem):
     def __init__(self,model):
         super().__init__(); self.model=model; self.pixmap=QPixmap(); self.setFlag(QGraphicsItem.ItemIsSelectable,True)
         raw=getattr(model,'image_data','')
-        if raw:self.pixmap.loadFromData(base64.b64decode(raw))
+        if raw:self.pixmap=QPixmap(decode_project_pixmap(raw))
     def boundingRect(self):
         if self.pixmap.isNull():return QRectF(-50,-50,100,100)
         return QRectF(-self.pixmap.width()/2,-self.pixmap.height()/2,self.pixmap.width(),self.pixmap.height())
@@ -75,7 +364,21 @@ class LogoItem(QGraphicsItem):
             else: stops=[(0,QColor('#ff5ca8')),(.18,QColor('#ffb14a')),(.36,QColor('#e8f65b')),(.54,QColor('#4ee3c1')),(.72,QColor('#54a8ff')),(.88,QColor('#a272ff')),(1,QColor('#ff5ca8'))]
             for pos,col in stops:g.setColorAt(pos,col)
             brush=QBrush(g)
-        p.fillPath(path,brush)
+        glass=max(0,min(100,getattr(m,'glass',0)))/100.0
+        p.save(); p.setOpacity(1-.55*glass); p.fillPath(path,brush); p.restore()
+        if glass:
+            p.save(); p.setClipPath(path)
+            sheen=QLinearGradient(br.topLeft(),br.bottomRight())
+            sheen.setColorAt(0,QColor(230,255,255,round(155*glass))); sheen.setColorAt(.42,QColor(150,225,255,round(20*glass))); sheen.setColorAt(.7,QColor(255,255,255,round(95*glass))); sheen.setColorAt(1,QColor(60,150,210,round(45*glass)))
+            p.fillPath(path,QBrush(sheen))
+            pen=QPen(QColor(220,250,255,round(220*glass)),3); pen.setJoinStyle(Qt.RoundJoin); p.setPen(pen); p.setBrush(Qt.NoBrush); p.drawPath(path); p.restore()
+        balloon=max(0,min(100,getattr(m,'balloon',0)))/100.0
+        if balloon:
+            p.save(); p.setClipPath(path)
+            shade=QLinearGradient(br.topLeft(),br.bottomLeft())
+            shade.setColorAt(0,QColor(255,255,255,round(150*balloon))); shade.setColorAt(.28,QColor(255,255,255,round(20*balloon))); shade.setColorAt(.72,QColor(30,10,40,round(35*balloon))); shade.setColorAt(1,QColor(20,5,30,round(130*balloon)))
+            p.fillPath(path,QBrush(shade))
+            rim=QPen(QColor(255,255,255,round(100*balloon)),max(2,br.height()*.06)); rim.setJoinStyle(Qt.RoundJoin); p.setPen(rim); p.setBrush(Qt.NoBrush); p.drawPath(path); p.restore()
         if m.bevel:
             size=max(1,int(m.bevel)); softness=max(0,min(100,getattr(m,'bevel_softness',35))); hs=max(0,min(100,getattr(m,'bevel_highlight',55))); ss=max(0,min(100,getattr(m,'bevel_shadow',45))); style=getattr(m,'bevel_style','OUTER')
             p.save(); p.setBrush(Qt.NoBrush); p.setClipPath(path)
@@ -167,6 +470,7 @@ class FontPreview(QWidget):
     def mouseDoubleClickEvent(self,e): self.doubleClicked.emit(self.family); super().mouseDoubleClickEvent(e)
 
 class GoView(QGraphicsView):
+    viewChanged=Signal()
     def __init__(self,scene,item,model=None,extrude_item=None,parent=None):
         super().__init__(scene,parent); self.logo=item; self.model=model; self.extrude_item=extrude_item; self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.mode=None; self.last=None; self.start_scene=None; self.start_pos=None; self.base_transform=QTransform(); self.base_rotation=0; self.base_scale=1; self.drag_origin=None; self.start_extrude_angle=45; self.start_extrude_depth=0; self.start_extrude_taper=0; self.snap_enabled=False; self.grid_spacing=25; self.selection_handler=None; self.selected_items=[]; self.group_start_positions={}; self.group_transform_states={}; self.group_center=QPointF()
@@ -243,7 +547,12 @@ class GoView(QGraphicsView):
         else:
             factor=1.12 if delta>0 else 1/1.12; current=self.transform().m11(); target=current*factor
             if 0.15 <= target <= 8.0: self.scale(factor,factor)
+        self.viewChanged.emit()
         e.accept()
+    def resizeEvent(self,event):
+        super().resizeEvent(event); self.viewChanged.emit()
+    def scrollContentsBy(self,dx,dy):
+        super().scrollContentsBy(dx,dy); self.viewChanged.emit()
     def mouseDoubleClickEvent(self,e):
         if e.button()==Qt.LeftButton and self.selection_handler:
             scene_pos=self.mapToScene(e.position().toPoint())
@@ -337,6 +646,118 @@ class GoView(QGraphicsView):
             self.mode=None; self.last=None; self.group_transform_states={}; e.accept(); return
         super().mouseReleaseEvent(e)
 
+class ShortcutLabel(QLabel):
+    doubleClicked=Signal()
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.LeftButton:self.doubleClicked.emit(); event.accept(); return
+        super().mouseDoubleClickEvent(event)
+
+class CanvasMinimap(QWidget):
+    def __init__(self,view,objects,parent=None):
+        super().__init__(parent); self.view=view; self.objects=objects
+        self.setMinimumSize(180,120); self.setToolTip('Click or drag to pan the canvas')
+        view.scene().changed.connect(lambda _:self.update()); view.viewChanged.connect(self.update)
+    def map_rect(self):
+        scene=self.view.sceneRect(); area=QRectF(self.rect()).adjusted(4,4,-4,-4)
+        if scene.isEmpty() or area.isEmpty():return QRectF()
+        scale=min(area.width()/scene.width(),area.height()/scene.height())
+        w=scene.width()*scale; h=scene.height()*scale
+        return QRectF(area.center().x()-w/2,area.center().y()-h/2,w,h)
+    def paintEvent(self,event):
+        p=QPainter(self); p.setRenderHint(QPainter.Antialiasing); p.fillRect(self.rect(),QColor('#151310'))
+        scene=self.view.sceneRect(); target=self.map_rect()
+        if target.isEmpty():return
+        p.fillRect(target,QColor('#35312a')); p.save(); p.setClipRect(target)
+        tx=QTransform(); tx.translate(target.left(),target.top()); tx.scale(target.width()/scene.width(),target.height()/scene.height()); tx.translate(-scene.left(),-scene.top()); p.setTransform(tx)
+        for obj in self.objects():
+            if not obj.visible:continue
+            if isinstance(obj.item,ImageItem):
+                p.save(); p.setTransform(obj.item.sceneTransform(),True); p.drawPixmap(obj.item.boundingRect(),obj.item.pixmap,QRectF(obj.item.pixmap.rect())); p.restore()
+            else:
+                p.fillPath(obj.item.sceneTransform().map(obj.item.textPath()),QColor(getattr(obj.model,'fill1','#f3a62a')))
+        viewport=self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        pen=QPen(QColor('#70d7d1'),2); pen.setCosmetic(True); p.setPen(pen); p.setBrush(Qt.NoBrush); p.drawRect(viewport); p.restore()
+        p.setPen(QPen(QColor('#87602b'),1)); p.drawRect(target)
+    def pan(self,pos):
+        target=self.map_rect(); scene=self.view.sceneRect()
+        if target.isEmpty():return
+        x=max(target.left(),min(target.right(),pos.x())); y=max(target.top(),min(target.bottom(),pos.y()))
+        self.view.centerOn(scene.left()+(x-target.left())/target.width()*scene.width(),scene.top()+(y-target.top())/target.height()*scene.height())
+        self.update()
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton:self.pan(event.position()); event.accept(); return
+        super().mousePressEvent(event)
+    def mouseMoveEvent(self,event):
+        if event.buttons() & Qt.LeftButton:self.pan(event.position()); event.accept(); return
+        super().mouseMoveEvent(event)
+
+class CropPreview(QWidget):
+    cropChanged=Signal(QRect)
+    def __init__(self,image,crop,parent=None):
+        super().__init__(parent); self.image=image; self.crop=QRect(crop); self.start=None
+        self.setMinimumSize(400,280); self.setMouseTracking(True)
+    def image_rect(self):
+        area=QRectF(self.rect()).adjusted(4,4,-4,-4)
+        scale=min(area.width()/self.image.width(),area.height()/self.image.height())
+        w=self.image.width()*scale; h=self.image.height()*scale
+        return QRectF(area.center().x()-w/2,area.center().y()-h/2,w,h)
+    def set_crop(self,crop):
+        self.crop=QRect(crop); self.update()
+    def paintEvent(self,event):
+        p=QPainter(self); p.fillRect(self.rect(),QColor('#151310')); target=self.image_rect()
+        p.fillRect(target,QColor('#b5b5b5')); p.save(); p.setClipRect(target)
+        cell=12
+        for y in range(int(target.top()),int(target.bottom())+cell,cell):
+            for x in range(int(target.left()),int(target.right())+cell,cell):
+                if ((x-int(target.left()))//cell+(y-int(target.top()))//cell)%2:p.fillRect(x,y,cell,cell,QColor('#777777'))
+        p.drawImage(target,self.image)
+        sx=target.width()/self.image.width(); sy=target.height()/self.image.height()
+        selected=QRectF(target.left()+self.crop.x()*sx,target.top()+self.crop.y()*sy,self.crop.width()*sx,self.crop.height()*sy)
+        p.setPen(QPen(QColor('#70d7d1'),2)); p.setBrush(Qt.NoBrush); p.drawRect(selected); p.restore()
+    def image_point(self,pos):
+        target=self.image_rect()
+        x=round((pos.x()-target.left())/target.width()*self.image.width())
+        y=round((pos.y()-target.top())/target.height()*self.image.height())
+        return max(0,min(self.image.width(),x)),max(0,min(self.image.height(),y))
+    def drag_to(self,pos):
+        x,y=self.image_point(pos); x0,y0=self.start
+        left=min(x0,x); top=min(y0,y)
+        if left>=self.image.width():left=self.image.width()-1
+        if top>=self.image.height():top=self.image.height()-1
+        crop=QRect(left,top,max(1,abs(x-x0)),max(1,abs(y-y0)))
+        self.set_crop(crop); self.cropChanged.emit(crop)
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton:self.start=self.image_point(event.position()); self.drag_to(event.position()); event.accept(); return
+        super().mousePressEvent(event)
+    def mouseMoveEvent(self,event):
+        if self.start is not None and event.buttons() & Qt.LeftButton:self.drag_to(event.position()); event.accept(); return
+        super().mouseMoveEvent(event)
+    def mouseReleaseEvent(self,event):
+        if self.start is not None and event.button()==Qt.LeftButton:self.drag_to(event.position()); self.start=None; event.accept(); return
+        super().mouseReleaseEvent(event)
+
+class ExportPreviewDialog(QDialog):
+    def __init__(self,image,crop,parent=None):
+        super().__init__(parent); self.setWindowTitle('EXPORT PREVIEW / CROP'); self.resize(760,600)
+        layout=QVBoxLayout(self); layout.addWidget(QLabel('Drag to crop, or enter coordinates in canvas pixels.'))
+        self.preview=CropPreview(image,crop); layout.addWidget(self.preview,1)
+        row=QHBoxLayout(); self.fields=[]
+        for name,maximum in [('X',image.width()-1),('Y',image.height()-1),('WIDTH',image.width()),('HEIGHT',image.height())]:
+            row.addWidget(QLabel(name)); spin=QSpinBox(); spin.setRange(0 if name in ('X','Y') else 1,maximum); row.addWidget(spin); self.fields.append(spin)
+            spin.valueChanged.connect(self.fields_changed)
+        layout.addLayout(row); self.preview.cropChanged.connect(self.set_crop); self.set_crop(crop)
+        buttons=QHBoxLayout(); reset=QPushButton('FULL CANVAS'); reset.clicked.connect(lambda:self.set_crop(QRect(0,0,image.width(),image.height()))); buttons.addWidget(reset); buttons.addStretch()
+        cancel=QPushButton('CANCEL'); cancel.clicked.connect(self.reject); buttons.addWidget(cancel)
+        accept=QPushButton('USE CROP'); accept.clicked.connect(self.accept); buttons.addWidget(accept); layout.addLayout(buttons)
+    def set_crop(self,crop):
+        for spin,value in zip(self.fields,(crop.x(),crop.y(),crop.width(),crop.height())):
+            spin.blockSignals(True); spin.setValue(value); spin.blockSignals(False)
+        self.preview.set_crop(crop)
+    def fields_changed(self,value):
+        x,y,w,h=(spin.value() for spin in self.fields)
+        w=min(w,self.preview.image.width()-x); h=min(h,self.preview.image.height()-y)
+        self.set_crop(QRect(x,y,w,h))
+
 class MotifGlyph(QLabel):
     def __init__(self, glyph, parent=None):
         super().__init__('', parent); self.glyph=glyph; self.angle=0; self.active=False
@@ -380,6 +801,7 @@ class ReactiveModuleHeader(QWidget):
 class ExtrudeItem(QGraphicsItem):
     def __init__(self,parent=None,model=None):
         super().__init__(parent); self.m=model; self.setZValue(-20); self.setFlag(QGraphicsItem.ItemStacksBehindParent,True); self.setAcceptedMouseButtons(Qt.NoButton)
+        self._faces_cache_key=None; self._faces_cache=[]; self._resolved_cache_key=None; self._resolved_cache=None
     def boundingRect(self):
         if self.parentItem() and hasattr(self.parentItem(),'textPath'):
             d=getattr(self.m,'extrude_depth',0); return self.parentItem().textPath().boundingRect().adjusted(-d-40,-d-40,d+40,d+40)
@@ -525,38 +947,45 @@ class ExtrudeItem(QGraphicsItem):
         path=parent.textPath(); center=path.boundingRect().center(); ang=math.radians(getattr(self.m,'extrude_angle',45)); depth_vec=QPointF(math.cos(ang)*depth,math.sin(ang)*depth); taper=getattr(self.m,'extrude_taper',0)/100
         shade=getattr(self.m,'extrude_shade',35); contrast=getattr(self.m,'extrude_contrast',35); overlay=QColor(0,0,0,max(0,min(105,int(shade*.65+contrast*.2))))
         p.setRenderHint(QPainter.Antialiasing,True)
-        polygons=path.toSubpathPolygons(QTransform()); faces=[]
-        for poly in polygons:
-            pts=list(poly)
-            if len(pts)<2: continue
-            for i in range(len(pts)-1):
-                a,b=pts[i],pts[i+1]
-                if math.hypot(b.x()-a.x(),b.y()-a.y())<.35: continue
-                ra=self._rear_point(a,center,depth_vec,taper); rb=self._rear_point(b,center,depth_vec,taper)
-                cross=(b.x()-a.x())*depth_vec.y()-(b.y()-a.y())*depth_vec.x()
-                if abs(cross)<.05: continue
-                quad=self._quad_path(a,b,rb,ra); faces.append((cross,quad,a,b,ra,rb))
+        faces_key=(getattr(parent,'_path_cache_key',None),depth,round(depth_vec.x(),6),round(depth_vec.y(),6),round(taper,6))
+        if faces_key!=self._faces_cache_key:
+            polygons=path.toSubpathPolygons(QTransform()); faces=[]
+            for poly in polygons:
+                pts=list(poly)
+                if len(pts)<2: continue
+                for i in range(len(pts)-1):
+                    a,b=pts[i],pts[i+1]
+                    if math.hypot(b.x()-a.x(),b.y()-a.y())<.35: continue
+                    ra=self._rear_point(a,center,depth_vec,taper); rb=self._rear_point(b,center,depth_vec,taper)
+                    cross=(b.x()-a.x())*depth_vec.y()-(b.y()-a.y())*depth_vec.x()
+                    if abs(cross)<.05: continue
+                    quad=self._quad_path(a,b,rb,ra); faces.append((cross,quad,a,b,ra,rb))
+            faces.sort(key=lambda f:f[0])
+            self._faces_cache_key=faces_key; self._faces_cache=faces
+        faces=list(self._faces_cache)
         # Back-facing strips first; front-facing strips last.
-        faces.sort(key=lambda f:f[0])
         opacity=max(0.0,min(1.0,getattr(self.m,'extrude_opacity',100)/100.0))
-        render_faces=faces
-        if opacity>=.999:
-            # Exact 100% is a solid wall. Resolve overlapping quads so only the
-            # topmost visible portion of each local plane is painted.
+        opaque=opacity>=.999
+        resolved_key=(faces_key,opaque)
+        if self._resolved_cache_key!=resolved_key:
             covered=QPainterPath(); resolved=[]
-            for cross,quad,a,b,ra,rb in reversed(faces):
-                visible=quad.subtracted(covered)
-                if not visible.isEmpty(): resolved.append((cross,visible,a,b,ra,rb))
-                covered=covered.united(quad)
-            render_faces=list(reversed(resolved))
+            if opaque:
+                for cross,quad,a,b,ra,rb in reversed(faces):
+                    visible=quad.subtracted(covered)
+                    if not visible.isEmpty(): resolved.append((cross,visible,a,b,ra,rb))
+                    covered=covered.united(quad)
+                render_faces=list(reversed(resolved))
+            else:
+                render_faces=faces
+                for _,quad,_,_,_,_ in faces: covered=covered.united(quad)
+            self._resolved_cache_key=resolved_key; self._resolved_cache=(render_faces,covered)
+        render_faces,texture_mask=self._resolved_cache
+        if opaque:
             # An opaque union undercoat prevents antialias seams from revealing
             # the grid or rear geometry between neighboring contour planes.
             undercoat=QColor(getattr(self.m,'extrude_color','#287f9c')); undercoat.setAlpha(255)
-            p.save(); p.setOpacity(1.0); p.setPen(Qt.NoPen); p.fillPath(covered,QBrush(undercoat)); p.restore()
+            p.save(); p.setOpacity(1.0); p.setPen(Qt.NoPen); p.fillPath(texture_mask,QBrush(undercoat)); p.restore()
         material=getattr(self.m,'extrude_surface','SOLID'); special=material in ('CHROME','LIQUID METAL','IRIDESCENT','HAMMERED')
-        texture_mask=covered if opacity>=.999 else QPainterPath()
-        if opacity<.999:
-            for _,q,_,_,_,_ in faces: texture_mask=texture_mask.united(q)
         p.save(); p.setOpacity(opacity)
         for cross,quad,a,b,ra,rb in render_faces:
             br=quad.boundingRect(); p.setPen(Qt.NoPen); p.fillPath(quad,QBrush(QColor(getattr(self.m,'extrude_color','#287f9c'))) if special else self._quad_brush(br,a,b,ra,rb))
@@ -574,10 +1003,10 @@ class ExtrudeItem(QGraphicsItem):
 class EdgeOverlayItem(QGraphicsItem):
     def __init__(self,parent=None,model=None):
         super().__init__(parent); self.m=model; self.setZValue(20); self.setAcceptedMouseButtons(Qt.NoButton)
-        self._outline_cache_key=None; self._outline_samples=[]; self._outline_runs=[]
+        self._outline_cache_key=None; self._outline_samples=[]; self._outline_runs=[]; self._candidate_cache=None; self._choice_cache={}
     def boundingRect(self):
         if self.parentItem() and hasattr(self.parentItem(),'textPath'):
-            return self.parentItem().textPath().boundingRect().adjusted(-60,-85,60,145)
+            return self.parentItem().textPath().boundingRect().adjusted(-90,-135,90,145)
         return QRectF(-400,-220,800,440)
     def setEffect(self,name,value): self.prepareGeometryChange(); setattr(self.m,name,int(value)); self.update()
     def setColor(self,name,color): setattr(self.m,name+'_color',color.name()); self.update()
@@ -615,6 +1044,13 @@ class EdgeOverlayItem(QGraphicsItem):
             if all(abs(c[0]-q[0])>min_space for q in chosen): chosen.append(c)
             if len(chosen)>=count: break
         return sorted(chosen,key=lambda s:s[0])
+    def _cached_choice(self,runs,kind,count,seed,spacing):
+        key=(count,seed,spacing)
+        cached=self._choice_cache.get(kind)
+        if cached is None or cached[0]!=key:
+            if self._candidate_cache is None:self._candidate_cache=self._bottom_candidates(runs)
+            cached=(key,self._choose(self._candidate_cache,count,seed,spacing)); self._choice_cache[kind]=cached
+        return cached[1]
     def _liquid_drip(self,x,bottom,width,length,roundness,p):
         # Wide merged root, tapered neck, rounded liquid bulb.
         root=width*1.35; neck=max(1.5,width*(.28+.18*(1-roundness)))
@@ -628,21 +1064,51 @@ class EdgeOverlayItem(QGraphicsItem):
         parent=self.parentItem()
         if not parent or not hasattr(parent,'textPath'): return
         drips=getattr(self.m,'drips',0); ice=getattr(self.m,'ice',0); snow=getattr(self.m,'snow',0)
-        if drips<=0 and ice<=0 and snow<=0:return
+        fire=getattr(self.m,'fire',0); electric=getattr(self.m,'electric',0); smoke=getattr(self.m,'smoke',0)
+        if drips<=0 and ice<=0 and snow<=0 and fire<=0 and electric<=0 and smoke<=0:return
         path=parent.textPath(); path_key=getattr(parent,'_path_cache_key',None)
         if path_key is None:
-            samples=self._samples(path); runs=self._runs(samples)
+            samples=self._samples(path); runs=self._runs(samples); self._candidate_cache=None; self._choice_cache.clear()
         else:
             cache_key=(id(parent),path_key)
             if self._outline_cache_key!=cache_key:
                 self._outline_samples=self._samples(path)
                 self._outline_runs=self._runs(self._outline_samples)
                 self._outline_cache_key=cache_key
+                self._candidate_cache=None; self._choice_cache.clear()
             samples=self._outline_samples; runs=self._outline_runs
         p.setRenderHint(QPainter.Antialiasing,True); seed=getattr(self.m,'edge_seed',7)
+        if samples and smoke>0:
+            count=min(24,max(1,round(smoke*.24))); step=max(1,len(samples)//count)
+            p.save(); p.setPen(Qt.NoPen)
+            for i,(x,top,_) in enumerate(samples[::step][:count]):
+                for j in range(3):
+                    drift=(self._seeded(i*7+j,seed)-.5)*(12+j*8)
+                    size=5+j*3+smoke*.06; y=top-8-j*(10+smoke*.12)
+                    p.setBrush(QColor(160,165,170,max(10,round((85-j*17)*min(smoke,100)/100))))
+                    p.drawEllipse(QRectF(x+drift-size/2,y-size/2,size,size))
+            p.restore()
+        if samples and fire>0:
+            count=min(36,max(1,round(fire*.36))); step=max(1,len(samples)//count)
+            p.save(); p.setPen(Qt.NoPen)
+            for i,(x,top,_) in enumerate(samples[::step][:count]):
+                height=8+fire*.47*(.5+self._seeded(i+20,seed)); width=4+fire*.06
+                flame=QPainterPath(); flame.moveTo(x-width,top+2); flame.cubicTo(x-width,top-height*.35,x+width*.2,top-height*.55,x+(self._seeded(i+80,seed)-.5)*width,top-height); flame.cubicTo(x+width,top-height*.55,x+width,top-height*.2,x+width,top+2); flame.closeSubpath()
+                gradient=QLinearGradient(x,top-height,x,top+2); gradient.setColorAt(0,QColor(255,60,0,180)); gradient.setColorAt(.55,QColor(255,130,0,230)); gradient.setColorAt(1,QColor(255,235,80,240)); p.fillPath(flame,QBrush(gradient))
+            p.restore()
+        if len(samples)>1 and electric>0:
+            count=min(12,max(1,round(electric*.12))); p.save(); p.setBrush(Qt.NoBrush)
+            for i in range(count):
+                a=samples[min(len(samples)-1,int(self._seeded(i+41,seed)*len(samples)))]; b=samples[min(len(samples)-1,int(self._seeded(i+141,seed)*len(samples)))]
+                bolt=QPainterPath(); bolt.moveTo(a[0],a[1])
+                for j in range(1,5):
+                    t=j/5; jitter=(self._seeded(i*7+j,seed)-.5)*(8+electric*.25)
+                    bolt.lineTo(a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t-6+jitter)
+                bolt.lineTo(b[0],b[1]); glow=QPen(QColor(60,160,255,90),5); glow.setJoinStyle(Qt.RoundJoin); p.setPen(glow); p.drawPath(bolt); p.setPen(QPen(QColor(225,250,255,240),1.3)); p.drawPath(bolt)
+            p.restore()
         if drips>0:
             amount=max(1,getattr(self.m,'drip_amount',5)); length_ctl=getattr(self.m,'drip_length',35); width_ctl=getattr(self.m,'drip_width',45); var=getattr(self.m,'drip_variation',55)/100; roundness=getattr(self.m,'drip_roundness',70)/100
-            points=self._choose(self._bottom_candidates(runs),amount,seed,11)
+            points=self._cached_choice(runs,'drips',amount,seed,11)
             p.setPen(Qt.NoPen); p.setBrush(QColor(getattr(self.m,'drip_color','#19c9dc')))
             for i,(x,top,bottom) in enumerate(points):
                 rv=self._seeded(i+31,seed); width=2.3+width_ctl*.065*(.6+rv*var); length=5+length_ctl*(.30+.70*self._seeded(i+7,seed)*var)
@@ -653,7 +1119,7 @@ class EdgeOverlayItem(QGraphicsItem):
                     self._liquid_drip(sx,bottom,sw,sl,roundness,p)
         if ice>0:
             amount=max(1,getattr(self.m,'ice_amount',7)); length_ctl=getattr(self.m,'ice_length',30); width_ctl=getattr(self.m,'ice_width',35); cluster=getattr(self.m,'ice_cluster',45)/100
-            base=self._choose(self._bottom_candidates(runs),amount,seed+11,12); points=[]
+            base=self._cached_choice(runs,'ice',amount,seed+11,12); points=[]
             for i,c in enumerate(base):
                 points.append((c[0],c[1],c[2],1.0))
                 if self._seeded(i+70,seed)<cluster: points.append((c[0]+5,c[1],c[2],.42))
@@ -691,7 +1157,17 @@ class EdgeOverlayItem(QGraphicsItem):
 
 class Main(QMainWindow):
     def __init__(self):
-        super().__init__(); self.m=Model(); self.m.bold=False; self.m.italic=False; self.m.underline=False; self.m.strike=False; self.m.super_mode=0; self.m.tracking=0; self.m.hstretch=100; self.m.baseline=0; self.m.loco=25; self.m.typed_text_original=self.m.text; self.m.drips=0; self.m.ice=0; self.m.snow=0; self.m.drip_color='#19c9dc'; self.m.ice_color='#bfefff'; self.m.snow_color='#f6fbff'; self.m.drip_amount=5; self.m.drip_length=35; self.m.drip_width=45; self.m.drip_variation=55; self.m.drip_roundness=70; self.m.extrude_depth=0; self.m.extrude_angle=45; self.m.extrude_shade=35; self.m.extrude_outline=0; self.m.extrude_taper=0; self.m.extrude_contrast=35; self.m.extrude_opacity=100; self.m.extrude_rear_outline=False; self.m.extrude_rear_width=2; self.m.extrude_surface='SOLID'; self.m.extrude_gradient_dir='ALONG DEPTH'; self.m.extrude_color2='#70d7d1'; self.m.extrude_texture='NONE'; self.m.extrude_texture_dir='HORIZONTAL'; self.m.extrude_texture_spacing=5; self.m.extrude_texture_strength=35; self.m.extrude_texture_color='#111111'; self.m.extrude_color='#287f9c'; self.m.exporting=False; self.m.face_surface='SOLID'; self.m.bevel_style='OUTER'; self.m.bevel_highlight=55; self.m.bevel_shadow=45; self.m.bevel_softness=35; self.m.gloss=0; self.m.gloss_size=35; self.m.gloss_strength=70; self.m.gloss_profile='SOFT'; self.m.extrude_outline_color='#17120f'; self.m.ice_amount=7; self.m.ice_length=30; self.m.ice_width=35; self.m.ice_cluster=45; self.m.snow_coverage=55; self.m.snow_depth=20; self.m.snow_lumpiness=55; self.m.snow_overhang=35; self.m.edge_seed=7; self.m.canvas_tone=0; self.default_model_state=dict(self.m.__dict__); self.project_path=None; self._history=[]; self._history_index=-1; self._history_restoring=False; self._history_last=None; self.setWindowTitle('Go!LoGo // PROTOTYPE 0004 // BUILD 0.0.75 UNSAVED GUARD'); self.resize(1450,900); self.make_ui(); self.setup_history_and_telemetry()
+        super().__init__(); self.m=Model(); self.m.bold=False; self.m.italic=False; self.m.underline=False; self.m.strike=False; self.m.super_mode=0; self.m.tracking=0; self.m.hstretch=100; self.m.baseline=0; self.m.loco=25; self.m.typed_text_original=self.m.text; self.m.drips=0; self.m.ice=0; self.m.snow=0; self.m.drip_color='#19c9dc'; self.m.ice_color='#bfefff'; self.m.snow_color='#f6fbff'; self.m.drip_amount=5; self.m.drip_length=35; self.m.drip_width=45; self.m.drip_variation=55; self.m.drip_roundness=70; self.m.extrude_depth=0; self.m.extrude_angle=45; self.m.extrude_shade=35; self.m.extrude_outline=0; self.m.extrude_taper=0; self.m.extrude_contrast=35; self.m.extrude_opacity=100; self.m.extrude_rear_outline=False; self.m.extrude_rear_width=2; self.m.extrude_surface='SOLID'; self.m.extrude_gradient_dir='ALONG DEPTH'; self.m.extrude_color2='#70d7d1'; self.m.extrude_texture='NONE'; self.m.extrude_texture_dir='HORIZONTAL'; self.m.extrude_texture_spacing=5; self.m.extrude_texture_strength=35; self.m.extrude_texture_color='#111111'; self.m.extrude_color='#287f9c'; self.m.exporting=False; self.m.face_surface='SOLID'; self.m.bevel_style='OUTER'; self.m.bevel_highlight=55; self.m.bevel_shadow=45; self.m.bevel_softness=35; self.m.gloss=0; self.m.gloss_size=35; self.m.gloss_strength=70; self.m.gloss_profile='SOFT'; self.m.extrude_outline_color='#17120f'; self.m.ice_amount=7; self.m.ice_length=30; self.m.ice_width=35; self.m.ice_cluster=45; self.m.snow_coverage=55; self.m.snow_depth=20; self.m.snow_lumpiness=55; self.m.snow_overhang=35; self.m.edge_seed=7; self.m.canvas_tone=0; self.default_model_state=dict(self.m.__dict__); self.project_path=None; self._history=[]; self._history_index=-1; self._history_restoring=False; self._history_last=None; self.resize(1450,900); self.make_ui(); self.setup_history_and_telemetry()
+        self.setWindowTitle(f'Go!LoGo // BUILD {APP_VERSION}')
+        self.data_dir=Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation))/'GoLoGo'
+        self.settings=QSettings(str(self.data_dir/'settings.ini'),QSettings.IniFormat)
+        self.recovery_path=self.data_dir/'recovery'/f'{uuid.uuid4().hex}.gologo'
+        self._recovery_lock=None
+        self._export_worker=None; self._export_pending=False; self.export_crop=None
+        self._psd_import_worker=None; self._psd_import_pending=False; self._project_generation=0
+        QApplication.instance().fontDatabaseChanged.connect(self.refresh_installed_fonts)
+        self.setup_shortcuts(); self.install_shortcut_help(); self.refresh_recent_projects(); self.refresh_effect_presets()
+        self.autosave_timer=QTimer(self); self.autosave_timer.timeout.connect(self.autosave); self.autosave_timer.start(300000)
     def left_heading(self,title,reverse=False):
         w=QFrame(); w.setObjectName('leftHeading'); h=QHBoxLayout(w); h.setContentsMargins(8,7,6,7); h.setSpacing(5)
         label=QLabel(title); label.setObjectName('leftHeadingText'); h.addWidget(label)
@@ -724,6 +1200,7 @@ class Main(QMainWindow):
         text_btn.clicked.connect(self.activate_text_tool)
         create_layout.addWidget(text_btn)
         image_btn=QPushButton('IMG  IMPORT IMAGE'); image_btn.clicked.connect(self.import_image); create_layout.addWidget(image_btn)
+        psd_btn=QPushButton('PSD  IMPORT LAYERS'); psd_btn.clicked.connect(self.import_psd); create_layout.addWidget(psd_btn)
 
         glyph_btn = QPushButton('◉  GLYPH LAB')
         glyph_btn.clicked.connect(self.open_glyph_lab)
@@ -742,6 +1219,7 @@ class Main(QMainWindow):
         copy_object_btn=QPushButton('COPY'); copy_object_btn.clicked.connect(self.copy_object); object_actions.addWidget(copy_object_btn)
         self.delete_object_btn=QPushButton('DELETE'); self.delete_object_btn.clicked.connect(self.delete_object); object_actions.addWidget(self.delete_object_btn)
         objects_layout.addLayout(object_actions)
+        rename_object_btn=QPushButton('RENAME'); rename_object_btn.clicked.connect(self.rename_object); objects_layout.addWidget(rename_object_btn)
         order_actions=QHBoxLayout(); order_actions.setSpacing(5)
         self.object_up_btn=QPushButton('↑  FRONT'); self.object_up_btn.clicked.connect(lambda:self.move_active_object(1)); order_actions.addWidget(self.object_up_btn)
         self.object_down_btn=QPushButton('↓  BACK'); self.object_down_btn.clicked.connect(lambda:self.move_active_object(-1)); order_actions.addWidget(self.object_down_btn)
@@ -760,6 +1238,7 @@ class Main(QMainWindow):
         self.factory_reset_host=QWidget(); self.factory_reset_layout=QVBoxLayout(self.factory_reset_host); self.factory_reset_layout.setContentsMargins(0,4,0,4); lv.addWidget(self.factory_reset_host)
         project_layout,self.project_section=self.major_section(lv,'PROJECT',opened=False)
         openbtn=QPushButton('OPEN'); openbtn.clicked.connect(self.open_project); project_layout.addWidget(openbtn)
+        self.recent_projects=QComboBox(); self.recent_projects.addItem('RECENT PROJECTS'); self.recent_projects.activated.connect(self.open_recent_project); project_layout.addWidget(self.recent_projects)
         saverow=QHBoxLayout(); saverow.setSpacing(5)
         save=QPushButton('SAVE'); save.clicked.connect(self.save_project); saverow.addWidget(save)
         saveas=QPushButton('SAVE AS'); saveas.clicked.connect(self.save_project_as); saverow.addWidget(saveas)
@@ -767,12 +1246,16 @@ class Main(QMainWindow):
         output_layout,self.output_section=self.major_section(lv,'OUTPUT',opened=False)
         self.trim_check=QCheckBox('TRIM EDGES'); self.trim_check.setChecked(True); output_layout.addWidget(self.trim_check)
         outrow=QHBoxLayout(); outrow.addWidget(QLabel('SCALE')); self.export_scale=QSpinBox(); self.export_scale.setRange(1,8); self.export_scale.setValue(2); self.export_scale.setSuffix('x'); outrow.addWidget(self.export_scale); output_layout.addLayout(outrow)
+        preview=QPushButton('PREVIEW / CROP'); preview.clicked.connect(self.preview_export); output_layout.addWidget(preview)
         png=QPushButton('EXPORT PNG'); png.clicked.connect(self.export_png); output_layout.addWidget(png)
+        jpeg=QPushButton('EXPORT JPEG'); jpeg.clicked.connect(self.export_jpeg); output_layout.addWidget(jpeg)
         svg=QPushButton('EXPORT SVG'); svg.clicked.connect(self.export_svg); output_layout.addWidget(svg)
+        psd=QPushButton('EXPORT PHOTOSHOP PSD'); psd.clicked.connect(self.export_psd); output_layout.addWidget(psd)
+        nav_layout,self.navigator_section=self.major_section(lv,'NAVIGATOR',opened=False)
         lv.addStretch(); self.left_mode = 'open'
         self.left_restore=QPushButton('>'); self.left_restore.setObjectName('panelRestore'); self.left_restore.setFixedWidth(24); self.left_restore.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Expanding); self.left_restore.setToolTip('Restore left panel'); self.left_restore.clicked.connect(lambda:self.set_left_mode('open')); self.left_restore.setVisible(False); spl.addWidget(self.left_restore)
         self.left_scroll = QScrollArea(); self.left_scroll.setWidgetResizable(True); self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.left_scroll.setWidget(left); self.left_scroll.setMinimumWidth(220); self.left_scroll.setMaximumWidth(420); self.left_scroll.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding); spl.addWidget(self.left_scroll)
-        self.scene=QGraphicsScene(); self.item=LogoItem(self.m); self.scene.addItem(self.item); self.extrude_item=ExtrudeItem(self.item,self.m); self.edge_overlay=EdgeOverlayItem(self.item,self.m); self.objects=[]; first=LogoObject(self.m.text or 'TEXT',self.m,self.item,self.extrude_item,self.edge_overlay,True); self.objects.append(first); self.active_object=first; self.active_object_index=0; self.view=GoView(self.scene,self.item,self.m,self.extrude_item); self.view.selection_handler=self.canvas_select_item; self.selected_objects=[first]; self.view.selected_items=[self.item]; self.view.setRenderHints(QPainter.Antialiasing|QPainter.TextAntialiasing); self.view.setSceneRect(-500,-350,1000,700)
+        self.scene=QGraphicsScene(); self.item=LogoItem(self.m); self.scene.addItem(self.item); self.extrude_item=ExtrudeItem(self.item,self.m); self.edge_overlay=EdgeOverlayItem(self.item,self.m); self.objects=[]; first=LogoObject(self.m.text or 'TEXT',self.m,self.item,self.extrude_item,self.edge_overlay,True); self.objects.append(first); self.active_object=first; self.active_object_index=0; self.view=GoView(self.scene,self.item,self.m,self.extrude_item); self.view.selection_handler=self.canvas_select_item; self.selected_objects=[first]; self.view.selected_items=[self.item]; self.view.setRenderHints(QPainter.Antialiasing|QPainter.TextAntialiasing); self.view.setViewportUpdateMode(QGraphicsView.BoundingRectViewportUpdate); self.view.setSceneRect(-500,-350,1000,700)
         gridpen=QPen(QColor('#24221d')); gridpen.setWidth(1)
         major=QPen(QColor('#353127')); major.setWidth(1)
         self.grid_items=[]
@@ -780,11 +1263,12 @@ class Main(QMainWindow):
         for y in range(-350,351,25): self.grid_items.append(self.scene.addLine(-500,y,500,y,major if y%100==0 else gridpen))
         self.item.setZValue(10); spl.addWidget(self.view)
         self.view.setBackgroundBrush(QColor('#0d0e0d'))
+        self.minimap=CanvasMinimap(self.view,lambda:self.objects); nav_layout.addWidget(self.minimap)
         sc=QScrollArea(); self.right_scroll=sc; sc.setMinimumWidth(260); sc.setMaximumWidth(460); sc.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding); sc.setStyleSheet('QScrollArea{background:#1b1612;border-left:1px solid #554024}'); sc.setWidgetResizable(True); ins=QWidget(); self.iv=QVBoxLayout(ins); sc.setWidget(ins); spl.addWidget(sc)
         self.right_restore=QPushButton('<'); self.right_restore.setObjectName('panelRestore'); self.right_restore.setFixedWidth(24); self.right_restore.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Expanding); self.right_restore.setToolTip('Restore right panel'); self.right_restore.clicked.connect(lambda:self.set_right_mode('open')); self.right_restore.setVisible(False); spl.addWidget(self.right_restore)
         self.right_mode='open'; spl.setSizes([0,325,795,330,0])
         spl.setStretchFactor(0,0); spl.setStretchFactor(1,0); spl.setStretchFactor(2,1); spl.setStretchFactor(3,0); spl.setStretchFactor(4,0); self.build_inspector(); self.refresh_object_stack();
-        foot=QFrame(); foot.setStyleSheet('background:#17120f;border-top:1px solid #624423'); fh=QHBoxLayout(foot); fh.addWidget(QLabel("<span style='color:#287f9c'>/</span><span style='color:#d94b3d'>/</span><span style='color:#e37727'>/</span><span style='color:#e7b63a'>/</span>")); fh.addWidget(QLabel('BUILD 0.0.75 / UNSAVED GUARD')); fh.addStretch(); self.footer_help=QLabel('WHEEL VIEW / CTRL+WHEEL OBJECT / SHIFT+DRAG AXIS / ALT+LEFT PLANE TURN / RIGHT ROTATE / CTRL+RIGHT SKEW / ALT+RIGHT QUAD WARP / CTRL+ALT+RIGHT EXTRUDE / +SHIFT TAPER / MIDDLE RESET'); self.footer_help.setMinimumWidth(0); self.footer_help.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred); fh.addWidget(self.footer_help,1); fh.addSpacing(20); self.footer_absurdity=QLabel('ABSURDITY: WITHIN DESIGN TOLERANCE'); self.footer_absurdity.setMinimumWidth(0); self.footer_absurdity.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred); fh.addWidget(self.footer_absurdity); rv.addWidget(foot)
+        foot=QFrame(); foot.setStyleSheet('background:#17120f;border-top:1px solid #624423'); fh=QHBoxLayout(foot); fh.addWidget(QLabel("<span style='color:#287f9c'>/</span><span style='color:#d94b3d'>/</span><span style='color:#e37727'>/</span><span style='color:#e7b63a'>/</span>")); fh.addWidget(QLabel('GO!LOGO')); self.footer_help=ShortcutLabel('DOUBLE-CLICK FOR ALL SHORTCUTS'); self.footer_help.setCursor(Qt.PointingHandCursor); self.footer_help.setMinimumWidth(0); self.footer_help.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred); self.footer_help.doubleClicked.connect(self.toggle_shortcut_help); fh.addWidget(self.footer_help,1); self.shortcuts_button=QPushButton('SHORTCUTS'); self.shortcuts_button.clicked.connect(self.toggle_shortcut_help); fh.addWidget(self.shortcuts_button); rv.addWidget(foot)
         self.setStyleSheet('''
         QWidget{background:#211b16;color:#ead8b7;font-family:Segoe UI;font-size:10pt}
         QMainWindow{background:#15110e} QPushButton#masterResetButton{background:#2b1510;color:#ffb24a;border:2px solid #9a4f24;padding:8px;font-weight:900;} QPushButton#masterResetButton:hover{background:#4a2015;color:#ffd56a;border-color:#e37727;} QToolButton#moduleButton{} QToolButton#minorSectionButton{background:#211b16;color:#c98c38;border:0;border-bottom:1px solid #4d3924;padding:5px;text-align:left;font-size:9pt;} QToolButton#minorSectionButton:hover{color:#ffd56a;background:#2b2119;} QPushButton#typeStyleButton:checked{background:#E7B63A;color:#17120f;border:1px solid #FFD56A;font-weight:900;} QPushButton#typeStyleButton:hover{border-color:#e49a27;} QFrame#moduleHeader{background:transparent;border:0;} QToolButton#moduleButton{background:#18130f;color:#E7B63A;border:1px solid #60482e;border-bottom-color:#8a622d;padding:6px 12px;font-weight:900;} QToolButton#moduleButton:hover{background:#2b2119;color:#FFD56A;border-color:#e49a27;} QLabel#moduleMotif{background:transparent;border:0;color:#d94b3d;font-family:Consolas;font-weight:900;font-size:11pt;padding:0;} QFrame#leftRail{background:#17120f;border-right:1px solid #60482e;} QPushButton#railButton{background:#211b16;color:#E7B63A;border:1px solid #60482e;font-size:15px;font-weight:900;padding:0;} QPushButton#railButton:hover{background:#3a291c;border-color:#70d7d1;color:#70d7d1;}
@@ -824,7 +1308,7 @@ class Main(QMainWindow):
             row=QWidget(); row.setObjectName('objectRowActive' if active else 'objectRowSelected' if secondary else 'objectRow'); h=QHBoxLayout(row); h.setContentsMargins(4,2,4,2); h.setSpacing(4)
             primary=QLabel('●' if active else '○' if secondary else '·'); primary.setObjectName('primaryActive' if active else 'primarySelected' if secondary else 'primaryIdle'); primary.setFixedWidth(26); primary.setAlignment(Qt.AlignCenter); h.addWidget(primary)
             eye=QPushButton('◉' if obj.visible else '◎'); eye.setObjectName('visibilityButton'); eye.setFixedWidth(28); eye.clicked.connect(lambda checked=False,o=obj:self.toggle_object_visibility(o)); h.addWidget(eye)
-            select=QPushButton((('IMG  '+obj.name) if getattr(obj.model,'object_type','text')=='image' else ('T  '+(obj.model.text or 'TEXT')))[:28]); select.setObjectName('objectSelectActive' if active else 'objectSelect'); select.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed); select.setMinimumWidth(0); select.clicked.connect(lambda checked=False,o=obj:self.select_object(o,bool(QApplication.keyboardModifiers() & Qt.ControlModifier))); h.addWidget(select,1); self.object_row_buttons[id(obj)]=select
+            select=QPushButton((('IMG  ' if getattr(obj.model,'object_type','text')=='image' else 'T  ')+obj.name)[:28]); select.setObjectName('objectSelectActive' if active else 'objectSelect'); select.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed); select.setMinimumWidth(0); select.clicked.connect(lambda checked=False,o=obj:self.select_object(o,bool(QApplication.keyboardModifiers() & Qt.ControlModifier))); h.addWidget(select,1); self.object_row_buttons[id(obj)]=select
             self.object_stack_layout.addWidget(row)
         if hasattr(self,'delete_object_btn'):self.delete_object_btn.setEnabled(len(self.objects)>1)
         if hasattr(self,'object_up_btn') and self.active_object in self.objects:
@@ -854,16 +1338,77 @@ class Main(QMainWindow):
         if self.active_object not in self.objects:return
         i=self.objects.index(self.active_object); j=i+direction
         if j<0 or j>=len(self.objects):return
+        self._capture_history()
         self.objects[i],self.objects[j]=self.objects[j],self.objects[i]; self.active_object_index=self.objects.index(self.active_object); self._sync_object_z_order(); self.refresh_object_stack(); self._capture_history(force=True)
     def toggle_object_visibility(self,obj):
+        self._capture_history()
         obj.setVisible(not obj.visible)
         if not obj.visible and obj is self.active_object: obj.item.setSelected(False)
         elif obj is self.active_object: obj.item.setSelected(True)
         self._apply_selection_visuals(); self.scene.update(); self._capture_history(force=True)
     def delete_object(self):
         if len(self.objects)<=1:return
+        self._capture_history()
         obj=self.active_object; idx=self.objects.index(obj); self.objects.remove(obj); self.selected_objects=[o for o in getattr(self,'selected_objects',[]) if o is not obj]; self.scene.removeItem(obj.item)
         replacement=self.objects[min(idx,len(self.objects)-1)]; self.selected_objects=[replacement]; self._sync_object_z_order(); self.set_active_object(replacement); self._apply_selection_visuals(); self.refresh_object_stack(); self._capture_history(force=True); self.statusBar().showMessage('OBJECT  /  DELETED',2000)
+    def rename_object(self):
+        name,ok=QInputDialog.getText(self,'Rename object','Object name:',text=self.active_object.name)
+        if not ok:return
+        name=name.strip()
+        if not name:
+            QMessageBox.warning(self,'RENAME OBJECT','Enter a non-empty object name.'); return
+        self._capture_history(); self.active_object.name=name; self.refresh_object_stack(); self._capture_history(force=True)
+
+    def setup_shortcuts(self):
+        self._shortcuts=[]
+        for key,_,method in SHORTCUT_KEYS:
+            shortcut=QShortcut(QKeySequence(key),self); shortcut.activated.connect(getattr(self,method)); self._shortcuts.append(shortcut)
+
+    def install_shortcut_help(self):
+        self.shortcut_panel=QScrollArea(); self.shortcut_panel.setWidgetResizable(True); self.shortcut_panel.setMaximumHeight(220)
+        body=QWidget(); grid=QGridLayout(body)
+        entries=[(key,description) for key,description,_ in SHORTCUT_KEYS]+MOUSE_SHORTCUTS
+        columns=2; rows=(len(entries)+columns-1)//columns
+        for i,(key,description) in enumerate(entries):
+            label=QLabel(f'{key}  —  {description}'); label.setWordWrap(True); grid.addWidget(label,i%rows,i//rows)
+        self.shortcut_panel.setWidget(body); self.shortcut_panel.hide()
+        layout=self.centralWidget().layout(); layout.insertWidget(layout.count()-1,self.shortcut_panel)
+
+    def toggle_shortcut_help(self):
+        self.shortcut_panel.setVisible(not self.shortcut_panel.isVisible())
+
+    def copy_to_clipboard(self):
+        selected=[obj for obj in self.objects if obj in self.selected_objects]
+        data=pack_project_assets({'format':'Go!LoGo Objects','objects':[obj.snapshot() for obj in selected],'active_object':selected.index(self.active_object)})
+        mime=QMimeData(); mime.setData(OBJECT_MIME,QByteArray(json.dumps(data).encode('utf-8')))
+        QApplication.clipboard().setMimeData(mime)
+        self.statusBar().showMessage(f'OBJECTS COPIED  /  {len(selected)}',2000)
+
+    def paste_from_clipboard(self):
+        mime=QApplication.clipboard().mimeData()
+        if not mime.hasFormat(OBJECT_MIME):
+            self.statusBar().showMessage('CLIPBOARD DOES NOT CONTAIN A GO!LOGO OBJECT',3000); return
+        try:
+            data=json.loads(bytes(mime.data(OBJECT_MIME)).decode('utf-8'))
+            if not isinstance(data,dict): raise ValueError('Clipboard data is invalid.')
+            if data.get('format')=='Go!LoGo Objects':
+                data=unpack_project_assets(data); states=self._validate_project_states(data['objects'])
+                active_index=int(data.get('active_object',0))
+                if not 0<=active_index<len(states): raise ValueError('Clipboard selection is invalid.')
+            else:
+                states=self._validate_project_states([data]); active_index=0
+            self._capture_history()
+            pasted=[]
+            for state in states:
+                model=Model()
+                for key,value in state['model'].items(): setattr(model,key,value)
+                geo=state['object']; obj=self._create_scene_object(model,state['name']+' COPY',QPointF(geo['x']+18,geo['y']+18))
+                obj.item.setRotation(geo['rotation']); obj.item.setScale(geo['scale']); obj.item.setTransform(QTransform(*geo['transform']))
+                obj.setVisible(state['visible']); pasted.append(obj)
+            self.selected_objects=pasted; self.set_active_object(pasted[active_index]); self._apply_selection_visuals(); self._capture_history(force=True)
+            self.statusBar().showMessage(f'OBJECTS PASTED  /  {len(pasted)}',2000)
+        except (ValueError,TypeError,KeyError,UnicodeError) as exc:
+            QMessageBox.warning(self,'PASTE FAILED',str(exc))
     def sync_inspector_from_active(self):
         m=self.m
         def set_value(name,value):
@@ -921,32 +1466,89 @@ class Main(QMainWindow):
         if source is None:
             # NEW starts clean while keeping the established complete model vocabulary.
             preserved_canvas=getattr(m,'canvas_tone',0); m=Model()
-            defaults=self.m.__dict__.copy()
+            defaults=self.default_model_state.copy()
             for key,value in defaults.items(): setattr(m,key,value)
             # Reset through the same known defaults used by the first object.
             for key,value in {'text':'TEXT','bold':False,'italic':False,'underline':False,'strike':False,'tracking':0,'hstretch':100,'baseline':0,'outline':0,'shadow':0,'glow':0,'echo':0,'bevel':0,'gloss':0,'drips':0,'ice':0,'snow':0,'extrude_depth':0,'canvas_tone':preserved_canvas}.items(): setattr(m,key,value)
             m.typed_text_original='TEXT'
         m.exporting=False
         return m
-    def _create_scene_object(self,model,name,pos=None):
+    def _create_scene_object(self,model,name,pos=None,update_stack=True):
         is_image=getattr(model,'object_type','text')=='image'
         item=ImageItem(model) if is_image else LogoItem(model); self.scene.addItem(item); extrude=None if is_image else ExtrudeItem(item,model); edge=None if is_image else EdgeOverlayItem(item,model)
         item.setZValue(10+len(self.objects)*10)
         if pos is not None:item.setPos(pos)
-        obj=LogoObject(name,model,item,extrude,edge,True); self.objects.append(obj); self._sync_object_z_order(); self.refresh_object_stack(); return obj
+        obj=LogoObject(name,model,item,extrude,edge,True); self.objects.append(obj)
+        if update_stack:self._sync_object_z_order(); self.refresh_object_stack()
+        return obj
     def import_image(self):
         path,_=QFileDialog.getOpenFileName(self,'Import Image Layer','','Images (*.png *.webp *.jpg *.jpeg *.bmp)')
         if not path:return
         try:
             raw=Path(path).read_bytes(); pix=QPixmap(); pix.loadFromData(raw)
             if pix.isNull():raise ValueError('The selected file could not be decoded as an image.')
-            model=Model(); model.object_type='image'; model.image_data=base64.b64encode(raw).decode('ascii'); model.image_name=Path(path).name; model.text=''; model.exporting=False
+            model=Model(); model.object_type='image'; model.image_data=self._intern_image(base64.b64encode(raw).decode('ascii')); model.image_name=Path(path).name; model.text=''; model.exporting=False
             obj=self._create_scene_object(model,Path(path).name,QPointF(18*len(self.objects),18*len(self.objects))); self.selected_objects=[obj]; self.set_active_object(obj); self._apply_selection_visuals(); self._capture_history(force=True); self.statusBar().showMessage(f'IMAGE LAYER  /  {Path(path).name}',3000)
         except Exception as exc: QMessageBox.critical(self,'IMPORT FAILED',str(exc))
+    def import_psd(self):
+        if self._psd_import_pending:
+            self.statusBar().showMessage('A PSD import is already in progress.',3000); return
+        path,_=QFileDialog.getOpenFileName(self,'Import Photoshop Layers','','Photoshop files (*.psd *.psb)')
+        if not path:return
+        self._psd_import_pending=True
+        self._psd_import_project_generation=self._project_generation
+        self._psd_import_progress=QProgressDialog('Reading PSD layers...','Cancel',0,0,self)
+        self._psd_import_progress.setWindowTitle('IMPORT PSD'); self._psd_import_progress.setWindowModality(Qt.NonModal)
+        self._psd_import_progress.setMinimumDuration(0); self._psd_import_progress.setAutoClose(False)
+        self._psd_import_worker=PSDImportWorker(path,self)
+        self._psd_import_progress.canceled.connect(self._psd_import_worker.cancel)
+        self._psd_import_worker.result.connect(self._psd_import_result)
+        self._psd_import_worker.finished.connect(self._psd_import_finished)
+        self._psd_import_progress.show(); self._psd_import_worker.start()
+
+    def _psd_import_result(self,status,message,layers,size,warnings):
+        if status=='cancelled':
+            self.statusBar().showMessage('PSD IMPORT CANCELLED',5000); return
+        if status=='error':
+            QMessageBox.critical(self,'PSD IMPORT FAILED',message); return
+        if self._psd_import_worker.cancel_event.is_set():
+            self.statusBar().showMessage('PSD IMPORT CANCELLED',5000); return
+        if self._psd_import_project_generation!=self._project_generation:
+            QMessageBox.warning(self,'PSD IMPORT CANCELLED','The project changed while the PSD was loading. Import it again into the current project.'); return
+        try:
+            for _,_,raw,_,_,_,_ in layers:
+                if decode_project_pixmap(raw).isNull():raise ValueError('A PSD layer could not be decoded.')
+            self._capture_history()
+            old_active=self.active_object; old_selection=list(self.selected_objects); added=[]
+            center=self.view.sceneRect().center()
+            try:
+                for name,visible,raw,left,top,width,height in layers:
+                    model=Model(); model.object_type='image'; model.image_data=self._intern_image(raw); model.image_name=name; model.text=''; model.exporting=False
+                    pos=QPointF(center.x()-size[0]/2+left+width/2,center.y()-size[1]/2+top+height/2)
+                    obj=self._create_scene_object(model,name,pos,update_stack=False); added.append(obj); obj.setVisible(visible)
+                selected=next((obj for obj in reversed(added) if obj.visible),added[-1])
+                self._sync_object_z_order(); self.selected_objects=[selected]; self.set_active_object(selected,False); self._apply_selection_visuals()
+                self._capture_history(force=True)
+            except Exception:
+                for obj in added:
+                    self.objects.remove(obj); self.scene.removeItem(obj.item)
+                self.selected_objects=old_selection; self._sync_object_z_order(); self.set_active_object(old_active,False); self._apply_selection_visuals()
+                raise
+            self.statusBar().showMessage(f'PSD IMPORTED  /  {len(added)} LAYERS',5000)
+            if warnings:QMessageBox.warning(self,'PSD IMPORT LIMITATIONS','\n'.join(warnings))
+        except Exception as exc:
+            QMessageBox.critical(self,'PSD IMPORT FAILED',str(exc))
+
+    def _psd_import_finished(self):
+        worker=self._psd_import_worker; self._psd_import_worker=None; self._psd_import_pending=False
+        self._psd_import_progress.close()
+        if worker:worker.deleteLater()
     def new_object(self):
+        self._capture_history()
         model=self._model_from_template(None); obj=self._create_scene_object(model,'TEXT',QPointF(18*len(self.objects),18*len(self.objects)))
         self.selected_objects=[obj]; self.set_active_object(obj); self._apply_selection_visuals(); self._capture_history(force=True); self.statusBar().showMessage('OBJECT  /  NEW',2000)
     def copy_object(self):
+        self._capture_history()
         source=self.active_object; model=self._model_from_template(source.model); pos=source.item.pos()+QPointF(18,18); obj=self._create_scene_object(model,(source.name or 'TEXT')+' COPY',pos)
         obj.item.setRotation(source.item.rotation()); obj.item.setScale(source.item.scale()); obj.item.setTransform(QTransform(source.item.transform()))
         self.selected_objects=[obj]; self.set_active_object(obj); self._apply_selection_visuals(); self._capture_history(force=True); self.statusBar().showMessage('OBJECT  /  COPY',2000)
@@ -959,12 +1561,36 @@ class Main(QMainWindow):
         self.item.prepareGeometryChange()
         if self.extrude_item:self.extrude_item.prepareGeometryChange()
         if self.edge_overlay:self.edge_overlay.prepareGeometryChange()
-        self.m.text=value; self.m.typed_text_original=value; self.active_object.name=value or 'TEXT'
+        if self.active_object.name==(self.m.text or 'TEXT'): self.active_object.name=value or 'TEXT'
+        self.m.text=value; self.m.typed_text_original=value
         button=getattr(self,'object_row_buttons',{}).get(id(self.active_object))
-        if button:button.setText(('T  '+(value or 'TEXT'))[:28])
+        if button:button.setText(('T  '+self.active_object.name)[:28])
         self.object_label.setText(f'T   {value or "TEXT"}'); self.refresh()
 
+    def update_font_combo(self,combo,families,selected):
+        blocked=combo.blockSignals(True)
+        try:
+            combo.clear(); combo.addItems(families)
+            if selected and combo.findText(selected)<0:combo.addItem(selected)
+            combo.setCurrentText(selected)
+        finally:combo.blockSignals(blocked)
+
+    def refresh_installed_fonts(self):
+        families=QFontDatabase.families()
+        self.update_font_combo(self.font_combo,families,self.m.family)
+        return families
+
+    def add_font_file(self,parent):
+        path,_=QFileDialog.getOpenFileName(parent,'Add Font File','','Font files (*.ttf *.otf *.ttc *.otc)')
+        if not path:return False
+        if QFontDatabase.addApplicationFont(path)<0:
+            QMessageBox.critical(parent,'FONT LOAD FAILED',f'Could not load font file:\n{path}')
+            return False
+        self.refresh_installed_fonts()
+        return True
+
     def open_font_explorer(self):
+        self._capture_history(); original_family=self.m.family
         d=QDialog(self); d.setWindowTitle('Go!LoGo // FONT EXPLORER'); d.resize(900,700)
         v=QVBoxLayout(d); top=QHBoxLayout(); search=QLineEdit(); search.setPlaceholderText('SEARCH INSTALLED FONTS'); sample=QLineEdit(self.m.text or 'Go!LoGo'); sample.setPlaceholderText('PREVIEW TEXT'); top.addWidget(search,1); top.addWidget(sample,1); v.addLayout(top)
         letters=QHBoxLayout(); letters.setSpacing(2); letter_buttons=[]; active_letter={'value':'ALL'}
@@ -996,10 +1622,28 @@ class Main(QMainWindow):
             for name,button in letter_buttons:
                 button.blockSignals(True); button.setChecked(name==token); button.blockSignals(False)
             build()
+        def refresh_fonts():
+            nonlocal families
+            families=self.refresh_installed_fonts(); build()
+        def add_font():
+            if self.add_font_file(d):refresh_fonts()
         for token,button in letter_buttons: button.clicked.connect(lambda checked=False,t=token:choose_letter(t))
-        choose_letter('ALL'); search.textChanged.connect(lambda _:build()); sample.textChanged.connect(lambda _:build()); d.exec()
+        buttons=QHBoxLayout()
+        refresh=QPushButton('REFRESH FONTS'); refresh.clicked.connect(refresh_fonts); buttons.addWidget(refresh)
+        add=QPushButton('ADD FONT FILE'); add.clicked.connect(add_font); buttons.addWidget(add); buttons.addStretch()
+        cancel=QPushButton('CANCEL'); cancel.clicked.connect(d.reject); buttons.addWidget(cancel)
+        accept=QPushButton('USE FONT'); accept.clicked.connect(d.accept); buttons.addWidget(accept); v.addLayout(buttons)
+        choose_letter('ALL'); search.textChanged.connect(lambda _:build()); sample.textChanged.connect(lambda _:build())
+        restoring=self._history_restoring; self._history_restoring=True
+        try:
+            result=d.exec()
+            if result!=QDialog.Accepted:self.apply_font(original_family)
+        finally:
+            self._history_restoring=restoring
+        if result==QDialog.Accepted:self._capture_history()
 
     def apply_font(self,fam,status=None):
+        self._before_geometry_model_change()
         self.m.family=fam
         if hasattr(self,'font_combo'):
             self.font_combo.blockSignals(True); self.font_combo.setCurrentText(fam); self.font_combo.blockSignals(False)
@@ -1012,7 +1656,14 @@ class Main(QMainWindow):
     def open_glyph_lab(self):
         d=QDialog(self); d.setWindowTitle('Go!LoGo // GLYPH LAB'); d.resize(820,650)
         v=QVBoxLayout(d); top=QHBoxLayout(); top.addWidget(QLabel('FONT'))
-        fonts=QComboBox(); fonts.addItems(QFontDatabase.families()); fonts.setCurrentText(self.m.family); top.addWidget(fonts,1); v.addLayout(top)
+        fonts=QComboBox(); fonts.addItems(QFontDatabase.families()); fonts.setCurrentText(self.m.family); top.addWidget(fonts,1)
+        def refresh_fonts():
+            selected=fonts.currentText()
+            self.update_font_combo(fonts,self.refresh_installed_fonts(),selected)
+        def add_font():
+            if self.add_font_file(d):refresh_fonts()
+        refresh=QPushButton('REFRESH FONTS'); refresh.clicked.connect(refresh_fonts); top.addWidget(refresh)
+        add=QPushButton('ADD FONT FILE'); add.clicked.connect(add_font); top.addWidget(add); v.addLayout(top)
         marker=self.retro_marker(); v.addWidget(marker); info=QLabel('DOUBLE-CLICK A GLYPH TO DEPLOY  /  discovery before configuration'); info.setStyleSheet('color:#e9a23b;font-weight:bold'); v.addWidget(info)
         area=QScrollArea(); area.setWidgetResizable(True); host=QWidget(); grid=QGridLayout(host); grid.setSpacing(4); area.setWidget(host); v.addWidget(area,1)
         status=QLabel(''); v.addWidget(status)
@@ -1037,7 +1688,7 @@ class Main(QMainWindow):
         glyphs={'MATERIAL':'■','OUTLINE':'/','SHADOW':'\\','GLOW':'◆','ECHO':'~','BEVEL':'◇','GLOSS':'●','HISTORY':'▷','TELEMETRY':':','INTERACTION':'⌁','LOCO':'+','DRIPS':'|','ICE':'*','SNOW':'*','DRIPS':'|','ICE':'*','FIRE':'^','ELECTRIFY':'~','SMOKE':'~','SNOW':'*','GLASS':'◇','BALLOON':'○','3D':'▰','3D / EXTRUDE':'▰'}
         header=ReactiveModuleHeader(title,glyphs.get(title,'•'),opened)
         body=QWidget(); body.setVisible(opened); header.toggled.connect(body.setVisible)
-        destination=self.left_control_layout if title in ('HISTORY','TELEMETRY','INTERACTION') else (self._fun_layout if hasattr(self,'_fun_layout') and title in ('DRIPS','ICE','SNOW','3D / EXTRUDE','LOCO') else self.iv)
+        destination=self.left_control_layout if title in ('HISTORY','TELEMETRY','INTERACTION') else (self._fun_layout if hasattr(self,'_fun_layout') and title in ('EFFECT PRESETS','DRIPS','ICE','SNOW','FIRE','ELECTRIFY','SMOKE','GLASS','BALLOON','3D / EXTRUDE','LOCO') else self.iv)
         destination.addWidget(header); destination.addWidget(body)
         if title not in ('HISTORY','TELEMETRY','INTERACTION'):
             if not hasattr(self,'text_only_decks'): self.text_only_decks=[]
@@ -1049,9 +1700,9 @@ class Main(QMainWindow):
         constants=getattr(getattr(callback,'__code__',None),'co_consts',())
         valid=set(getattr(self,'default_model_state',{}))
         return next((v for v in constants if isinstance(v,str) and v in valid),None)
-    def slider(self,parent,lo,hi,val,fn):
-        s=QSlider(Qt.Horizontal); s.setRange(lo,hi); s.setValue(val); s.valueChanged.connect(fn); parent.addWidget(s)
-        attr=self._control_model_attr(fn)
+    def slider(self,parent,lo,hi,val,fn,attr=None):
+        s=QSlider(Qt.Horizontal); s.setRange(lo,hi); s.setValue(val); s.valueChanged.connect(lambda value:(self._before_geometry_model_change(),fn(value))); parent.addWidget(s)
+        attr=attr or self._control_model_attr(fn)
         if attr:
             if not hasattr(self,'model_bound_sliders'): self.model_bound_sliders=[]
             self.model_bound_sliders.append((s,None,attr))
@@ -1063,6 +1714,8 @@ class Main(QMainWindow):
         object_layout,self.object_section=self.major_section(self.iv,'OBJECT',right=True,opened=False,reverse=True); self.text_edit=QLineEdit(self.m.text); self.text_edit.textChanged.connect(self.text_changed); object_layout.addWidget(self.text_edit)
         scale_row=QHBoxLayout(); scale_row.addWidget(QLabel('OBJECT SCALE')); self.object_scale_slider=QSlider(Qt.Horizontal); self.object_scale_slider.setRange(10,400); self.object_scale_slider.setValue(100); self.object_scale_slider.valueChanged.connect(self.set_object_scale); scale_row.addWidget(self.object_scale_slider,1); self.object_scale_value=QLabel('100%'); self.object_scale_value.setFixedWidth(46); scale_row.addWidget(self.object_scale_value); object_layout.addLayout(scale_row)
         type_layout,self.type_section=self.major_section(self.iv,'TYPE',right=True,opened=False,reverse=True); self.font_combo=QComboBox(); self.font_combo.addItems(QFontDatabase.families()); self.font_combo.setCurrentText(self.m.family); self.font_combo.currentTextChanged.connect(self.set_font_family); type_layout.addWidget(self.font_combo)
+        font_actions=QHBoxLayout(); refresh_fonts=QPushButton('REFRESH FONTS'); refresh_fonts.clicked.connect(self.refresh_installed_fonts); font_actions.addWidget(refresh_fonts)
+        add_font=QPushButton('ADD FONT FILE'); add_font.clicked.connect(lambda:self.add_font_file(self)); font_actions.addWidget(add_font); type_layout.addLayout(font_actions)
         style_row=QHBoxLayout(); self.type_style_buttons={}
         for label, attr in [('B','bold'),('I','italic'),('U','underline'),('S','strike')]:
             btn=QPushButton(label); btn.setCheckable(True); btn.setObjectName('typeStyleButton'); self.type_style_buttons[attr]=btn
@@ -1075,6 +1728,11 @@ class Main(QMainWindow):
         base_row=QHBoxLayout(); base_row.addWidget(QLabel('BASELINE')); self.baseline_spin=QSpinBox(); self.baseline_spin.setRange(-100,100); self.baseline_spin.valueChanged.connect(self.set_baseline); base_row.addWidget(self.baseline_spin); type_layout.addLayout(base_row)
         reset_type=QPushButton('RESET TYPE'); reset_type.clicked.connect(self.reset_type); type_layout.addWidget(reset_type)
         fun_layout,self.fun_section=self.major_section(self.iv,'FUN',right=True,opened=False,reverse=False); self._fun_layout=fun_layout
+        presets=self.deck('EFFECT PRESETS',False); self.effect_preset_combo=QComboBox(); presets.addWidget(self.effect_preset_combo)
+        preset_actions=QHBoxLayout()
+        for label,callback in [('APPLY',self.apply_effect_preset),('SAVE',self.save_effect_preset),('DELETE',self.delete_effect_preset)]:
+            button=QPushButton(label); button.clicked.connect(callback); preset_actions.addWidget(button)
+        presets.addLayout(preset_actions)
         seed_row=QHBoxLayout(); seed_row.addWidget(QLabel('EDGE SEED')); self.edge_seed_spin=QSpinBox(); self.edge_seed_spin.setRange(0,9999); self.edge_seed_spin.setValue(self.m.edge_seed); self.edge_seed_spin.valueChanged.connect(self.set_edge_seed); seed_row.addWidget(self.edge_seed_spin); self._fun_layout.addLayout(seed_row)
         q=self.deck('DRIPS',False)
         self.drip_master=self.fun_slider('ENABLE / INTENSITY',0,60,0,lambda v:self.edge_overlay.setEffect('drips',v)); q.addWidget(self.drip_master)
@@ -1098,6 +1756,11 @@ class Main(QMainWindow):
         q.addWidget(self.fun_slider('LUMPINESS',0,100,self.m.snow_lumpiness,lambda v:self.edge_overlay.setEffect('snow_lumpiness',v)))
         q.addWidget(self.fun_slider('OVERHANG',0,100,self.m.snow_overhang,lambda v:self.edge_overlay.setEffect('snow_overhang',v)))
         snow_color=QPushButton('SNOW COLOR'); snow_color.clicked.connect(lambda:self.pick_edge_color('snow',snow_color)); q.addWidget(snow_color)
+        q=self.deck('FIRE',False); q.addWidget(self.fun_slider('INTENSITY',0,100,0,lambda v:self.edge_overlay.setEffect('fire',v)))
+        q=self.deck('ELECTRIFY',False); q.addWidget(self.fun_slider('INTENSITY',0,100,0,lambda v:self.edge_overlay.setEffect('electric',v)))
+        q=self.deck('SMOKE',False); q.addWidget(self.fun_slider('INTENSITY',0,100,0,lambda v:self.edge_overlay.setEffect('smoke',v)))
+        q=self.deck('GLASS',False); q.addWidget(self.fun_slider('INTENSITY',0,100,0,lambda v:(setattr(self.m,'glass',v),self.refresh())))
+        q=self.deck('BALLOON',False); q.addWidget(self.fun_slider('INTENSITY',0,100,0,lambda v:(setattr(self.m,'balloon',v),self.refresh())))
 
         q=self.deck('3D / EXTRUDE',False)
         geo,_=self.minor_section(q,'GEOMETRY',True)
@@ -1136,7 +1799,7 @@ class Main(QMainWindow):
         gg=QHBoxLayout(); p.addLayout(gg); a=QPushButton('COLOR A'); a.clicked.connect(lambda:self.pick_color('fill1')); gg.addWidget(a); b=QPushButton('COLOR B'); b.clicked.connect(lambda:self.pick_color('fill2')); gg.addWidget(b)
         p.addWidget(QLabel('MATERIAL ANGLE')); self.slider(p,0,360,0,lambda x:(setattr(self.m,'angle',x),self.refresh()))
         for title,attr,hi,color in [('OUTLINE','outline',16,'outline_color'),('SHADOW','shadow',30,'shadow_color'),('GLOW','glow',30,'glow_color')]:
-            q=self.deck(title); self.slider(q,0,hi,getattr(self.m,attr),lambda x,a=attr:(setattr(self.m,a,x),self.refresh())); self.colorbtn(q,'COLOR',color)
+            q=self.deck(title); self.slider(q,0,hi,getattr(self.m,attr),lambda x,a=attr:(setattr(self.m,a,x),self.refresh()),attr); self.colorbtn(q,'COLOR',color)
         q=self.deck('ECHO'); self.slider(q,0,10,0,lambda x:(setattr(self.m,'echo',x),self.refresh())); self.slider(q,1,30,7,lambda x:(setattr(self.m,'echo_dist',x),self.refresh())); tog=QPushButton('SINGLE / COLORWAY'); tog.clicked.connect(lambda:(setattr(self.m,'echo_colorway',not self.m.echo_colorway),self.refresh())); q.addWidget(tog); self.colorbtn(q,'COLOR A','echo1'); self.colorbtn(q,'COLOR B','echo2')
         q=self.deck('BEVEL',False)
         q.addWidget(QLabel('BEVEL LAB'))
@@ -1183,6 +1846,107 @@ class Main(QMainWindow):
         row=QHBoxLayout(); row.addWidget(QLabel('GRID SPACING')); self.grid_spin=QSpinBox(); self.grid_spin.setRange(5,200); self.grid_spin.setValue(25); self.grid_spin.valueChanged.connect(self.set_grid_spacing); row.addWidget(self.grid_spin); q.addLayout(row)
         row=QHBoxLayout(); a=QPushButton('RESET OBJECT'); a.clicked.connect(self.reset_object); row.addWidget(a); b=QPushButton('RESET VIEW'); b.clicked.connect(self.reset_view); row.addWidget(b); q.addLayout(row)
         self.iv.addStretch()
+    def _effect_preset_defaults(self):
+        return {key:self.default_model_state[key] for key in EFFECT_PRESET_FIELDS}
+
+    def _validate_effect_preset(self,values):
+        if not isinstance(values,dict) or not values or set(values)-set(EFFECT_PRESET_FIELDS):
+            raise ValueError('An effect preset contains invalid fields.')
+        defaults=self._effect_preset_defaults()
+        for key,value in values.items():
+            if type(value) is not type(defaults[key]):raise ValueError(f'Invalid value for {key}.')
+            limit=9999 if key=='edge_seed' else 1000
+            if isinstance(value,int) and not isinstance(value,bool) and not -limit<=value<=limit:
+                raise ValueError(f'Invalid value for {key}.')
+            if isinstance(value,str) and len(value)>255:raise ValueError(f'Invalid value for {key}.')
+            if (key in ('fill1','fill2','echo1','echo2','extrude_color2') or key.endswith('_color')) and not QColor(value).isValid():
+                raise ValueError(f'Invalid color for {key}.')
+        defaults.update(values)
+        return defaults
+
+    def _read_effect_presets(self):
+        raw=self.settings.value('effect_presets','{}',type=str)
+        try:presets=json.loads(raw)
+        except (ValueError,TypeError) as exc:raise ValueError('Saved effect presets are not valid JSON.') from exc
+        if not isinstance(presets,dict):raise ValueError('Saved effect presets are invalid.')
+        for name,values in presets.items():
+            if not isinstance(name,str) or not name.strip() or len(name)>60:raise ValueError('A saved preset name is invalid.')
+            self._validate_effect_preset(values)
+        return presets
+
+    def _write_effect_presets(self,presets):
+        self.settings.setValue('effect_presets',json.dumps(presets,ensure_ascii=False))
+        self.settings.sync()
+        if self.settings.status()!=QSettings.NoError:raise OSError('Could not save effect presets.')
+
+    def refresh_effect_presets(self,selected=None):
+        if selected is None:selected=self.effect_preset_combo.currentData()
+        try:presets=self._read_effect_presets()
+        except ValueError as exc:
+            QMessageBox.warning(self,'EFFECT PRESETS',str(exc)); presets={}
+        blocked=self.effect_preset_combo.blockSignals(True)
+        try:
+            self.effect_preset_combo.clear()
+            for name in STARTER_EFFECT_PRESETS:self.effect_preset_combo.addItem(name+'  (STARTER)',('starter',name))
+            for name in sorted(presets,key=str.casefold):self.effect_preset_combo.addItem(name+'  (SAVED)',('saved',name))
+            index=next((i for i in range(self.effect_preset_combo.count()) if self.effect_preset_combo.itemData(i)==selected),-1)
+            if index>=0:self.effect_preset_combo.setCurrentIndex(index)
+        finally:self.effect_preset_combo.blockSignals(blocked)
+
+    def apply_effect_preset(self):
+        if getattr(self.m,'object_type','text')=='image':
+            self.statusBar().showMessage('Select a text object to use an effect preset.',3000); return
+        selection=self.effect_preset_combo.currentData()
+        if not selection:return
+        kind,name=selection
+        try:
+            values=STARTER_EFFECT_PRESETS[name] if kind=='starter' else self._read_effect_presets()[name]
+            values=self._validate_effect_preset(values)
+        except (ValueError,KeyError) as exc:
+            QMessageBox.warning(self,'EFFECT PRESETS',str(exc)); return
+        self._capture_history(); self._before_geometry_model_change()
+        current_case=self.case_combo.currentText()
+        for key,value in values.items():setattr(self.m,key,value)
+        self.sync_inspector_from_active()
+        self.case_combo.blockSignals(True); self.case_combo.setCurrentText(current_case); self.case_combo.blockSignals(False)
+        self.edge_seed_spin.blockSignals(True); self.edge_seed_spin.setValue(self.m.edge_seed); self.edge_seed_spin.blockSignals(False)
+        self.refresh(); self._capture_history(force=True)
+        self.statusBar().showMessage(f'EFFECT PRESET  /  {name}',3000)
+
+    def save_effect_preset(self):
+        if getattr(self.m,'object_type','text')=='image':
+            self.statusBar().showMessage('Select a text object to save an effect preset.',3000); return
+        name,ok=QInputDialog.getText(self,'Save effect preset','Preset name:')
+        if not ok:return
+        name=name.strip()
+        if not name or len(name)>60:
+            QMessageBox.warning(self,'EFFECT PRESETS','Enter a name between 1 and 60 characters.'); return
+        if name.casefold() in {item.casefold() for item in STARTER_EFFECT_PRESETS}:
+            QMessageBox.warning(self,'EFFECT PRESETS','Choose a name different from the starter presets.'); return
+        try:
+            presets=self._read_effect_presets()
+            existing=next((key for key in presets if key.casefold()==name.casefold()),None)
+            if existing is not None:
+                if QMessageBox.question(self,'OVERWRITE PRESET',f'Replace "{existing}"?',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+                del presets[existing]
+            presets[name]=self._validate_effect_preset({key:getattr(self.m,key) for key in EFFECT_PRESET_FIELDS})
+            self._write_effect_presets(presets); self.refresh_effect_presets(('saved',name))
+            self.statusBar().showMessage(f'EFFECT PRESET SAVED  /  {name}',3000)
+        except (ValueError,OSError) as exc:QMessageBox.warning(self,'EFFECT PRESETS',str(exc))
+
+    def delete_effect_preset(self):
+        selection=self.effect_preset_combo.currentData()
+        if not selection:return
+        kind,name=selection
+        if kind!='saved':
+            QMessageBox.information(self,'EFFECT PRESETS','Starter presets cannot be deleted.'); return
+        if QMessageBox.question(self,'DELETE PRESET',f'Delete "{name}"?',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+        try:
+            presets=self._read_effect_presets()
+            if name not in presets:raise ValueError('That preset no longer exists.')
+            del presets[name]; self._write_effect_presets(presets); self.refresh_effect_presets()
+        except (ValueError,OSError) as exc:QMessageBox.warning(self,'EFFECT PRESETS',str(exc))
+
     def apply_material_preset(self,name):
         # Presets are recipes, never locked modes. Preserve text/font and, for BALLOONIE, user colors.
         recipes={
@@ -1199,6 +1963,7 @@ class Main(QMainWindow):
         }
         recipe=recipes.get(name)
         if not recipe:return
+        self._capture_history(); self._before_geometry_model_change()
         for key,value in recipe.items(): setattr(self.m,key,value)
         # Keep visible combo boxes synchronized; sliders remain ordinary editable controls.
         for widget_name,attr in [('face_surface_combo','face_surface'),('bevel_style_combo','bevel_style'),('surface_combo','extrude_surface'),('texture_combo','extrude_texture')]:
@@ -1231,6 +1996,7 @@ class Main(QMainWindow):
     def set_font_family(self,value):
         self._before_geometry_model_change(); self.m.family=value; self.refresh()
     def set_tracking(self, value):
+        self._before_geometry_model_change()
         self.m.tracking = value
         self.refresh()
 
@@ -1241,9 +2007,13 @@ class Main(QMainWindow):
         if mode=='UPPERCASE': value=base.upper()
         elif mode=='lowercase': value=base.lower()
         else: value=base
-        self.m.text=value; self.active_object.name=value or 'TEXT'
+        self._before_geometry_model_change()
+        if self.active_object.name==(self.m.text or 'TEXT'): self.active_object.name=value or 'TEXT'
+        self.m.text=value
         if hasattr(self,'text_edit'):
             self.text_edit.blockSignals(True); self.text_edit.setText(value); self.text_edit.blockSignals(False)
+        button=getattr(self,'object_row_buttons',{}).get(id(self.active_object))
+        if button:button.setText(('T  '+self.active_object.name)[:28])
         self.object_label.setText(f'T   {value or "TEXT"}'); self.refresh()
 
     def set_type_width(self,value):
@@ -1252,6 +2022,7 @@ class Main(QMainWindow):
     def set_baseline(self,value):
         previous=getattr(self.m,'baseline',0); self.m.baseline=value; self.item.moveBy(0,value-previous); self.refresh()
     def apply_loco(self):
+        self._capture_history(); self._before_geometry_model_change()
         a=self.loco_spin.value()/100.0
         self.m.loco=self.loco_spin.value()
         # Controlled randomness: intensity expands ranges, but keeps the object recoverable with Undo.
@@ -1266,6 +2037,7 @@ class Main(QMainWindow):
 
     def reset_type(self):
         # Preserve actual text and chosen font; clear modifiers only.
+        self._capture_history(); self._before_geometry_model_change()
         for attr in ('bold','italic','underline','strike'):
             setattr(self.m,attr,False)
         self.m.tracking=0; self.m.hstretch=100; self.m.baseline=0
@@ -1284,7 +2056,7 @@ class Main(QMainWindow):
         if hasattr(self,'_capture_history'): self._capture_history(force=True)
 
     def fun_slider(self,label,lo,hi,value,callback):
-        box=QWidget(); row=QHBoxLayout(box); row.setContentsMargins(0,0,0,0); row.addWidget(QLabel(label)); s=QSlider(Qt.Horizontal); s.setRange(lo,hi); s.setValue(value); s.valueChanged.connect(callback); row.addWidget(s); n=QLabel(str(value)); s.valueChanged.connect(lambda v,l=n:l.setText(str(v))); row.addWidget(n); box._value_slider=s; box._value_label=n
+        box=QWidget(); row=QHBoxLayout(box); row.setContentsMargins(0,0,0,0); row.addWidget(QLabel(label)); s=QSlider(Qt.Horizontal); s.setRange(lo,hi); s.setValue(value); s.valueChanged.connect(lambda v:(self._before_geometry_model_change(),callback(v))); row.addWidget(s); n=QLabel(str(value)); s.valueChanged.connect(lambda v,l=n:l.setText(str(v))); row.addWidget(n); box._value_slider=s; box._value_label=n
         attr=self._control_model_attr(callback)
         if attr:
             if not hasattr(self,'model_bound_sliders'): self.model_bound_sliders=[]
@@ -1294,6 +2066,7 @@ class Main(QMainWindow):
     # These intentionally reuse stable renderer primitives. They are useful now and establish UI vocabulary
     # without pretending the future particle/deformation systems are already built.
     def master_reset(self):
+        self._before_geometry_model_change()
         # Image layers have geometry but no text renderer, edge overlay, or extrusion item.
         if getattr(self.m,'object_type','text')=='image':
             if hasattr(self,'_capture_history'): self._capture_history(force=True)
@@ -1392,18 +2165,22 @@ class Main(QMainWindow):
         center=max(360,total-left-right-lt-rt)
         self.spl.setSizes([lt,left,center,right,rt])
         self.spl.update()
+    def _intern_image(self,raw):
+        return next((obj.model.image_data for obj in self.objects if getattr(obj.model,'image_data',None)==raw),raw)
+
     def _normalize_model_data(self,saved):
         data=dict(self.default_model_state); data.update(saved if isinstance(saved,dict) else {})
         data['exporting']=False
         if data.get('object_type','text')=='image':
             raw=data.get('image_data','')
             if not isinstance(raw,str) or not raw: raise ValueError('Image layer is missing embedded image data.')
-            decoded=base64.b64decode(raw,validate=True); probe=QPixmap()
-            if not probe.loadFromData(decoded): raise ValueError('Embedded image data could not be decoded.')
+            data['image_data']=self._intern_image(raw)
+            probe=decode_project_pixmap(raw)
+            if probe.isNull(): raise ValueError('Embedded image data could not be decoded.')
         return data
     def _validation_local_rect(self,model):
         if model.get('object_type','text')=='image':
-            pix=QPixmap(); pix.loadFromData(base64.b64decode(model.get('image_data','')))
+            pix=decode_project_pixmap(model.get('image_data',''))
             if pix.isNull():return QRectF(-50,-50,100,100)
             return QRectF(-pix.width()/2,-pix.height()/2,pix.width(),pix.height())
         m=Model()
@@ -1452,32 +2229,68 @@ class Main(QMainWindow):
         if not self._confirm_discard_or_save():return
         path,_=QFileDialog.getOpenFileName(self,'Open Go!LoGo Project','','Go!LoGo Project (*.gologo)')
         if not path:return
+        self._open_project_path(path)
+
+    def _open_project_path(self,path):
         try:
             data=json.loads(Path(path).read_text(encoding='utf-8'))
-            if not isinstance(data,dict): raise ValueError('Project root must be a JSON object.')
-            states=data.get('objects')
-            if not isinstance(states,list) or not states:
-                legacy_model=data.get('model',{}) if isinstance(data.get('model',{}),dict) else {}
-                states=[{'name':legacy_model.get('text','TEXT'),'visible':True,'model':legacy_model,'object':data.get('object',{})}]
-            # Validate and normalize the complete incoming project before touching the current scene.
-            states=self._validate_project_states(states)
-            self._history_restoring=True
-            self._restore_composition(states,data.get('active_object',0))
-            view=data.get('view',{}); self.grid_check.setChecked(bool(view.get('grid',True))); self.snap_check.setChecked(bool(view.get('snap',False))); self.grid_spin.setValue(int(view.get('grid_spacing',25))); self.set_canvas_tone(int(view.get('canvas_tone',getattr(self.m,'canvas_tone',0))))
-            self.project_path=path; self._history=[]; self._history_index=-1; self._history_last=None; self._history_restoring=False; self._capture_history(force=True)
-            self._mark_saved_state(); self.statusBar().showMessage(f'OPENED  /  {path}',5000)
-        except Exception as exc:
-            self._history_restoring=False; QMessageBox.critical(self,'OPEN FAILED',str(exc))
+            self._load_project_data(data,path)
+            self._clear_recovery(); self.add_recent_project(path)
+            self.statusBar().showMessage(f'OPENED  /  {path}',5000)
+            return True
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            QMessageBox.critical(self,'OPEN FAILED',str(exc)); return False
+
+    def _load_project_data(self,data,path=None,recovered=False):
+        if not isinstance(data,dict): raise ValueError('Project root must be a JSON object.')
+        data=unpack_project_assets(data); states=data.get('objects')
+        if not isinstance(states,list) or not states:
+            legacy_model=data.get('model',{}) if isinstance(data.get('model',{}),dict) else {}
+            states=[{'name':legacy_model.get('text','TEXT'),'visible':True,'model':legacy_model,'object':data.get('object',{})}]
+        states=self._validate_project_states(states)
+        active_index=int(data.get('active_object',0)); view=data.get('view',{})
+        if not isinstance(view,dict): raise ValueError('Project view is invalid.')
+        spacing=int(view.get('grid_spacing',25)); tone=int(view.get('canvas_tone',0))
+        self._history_restoring=True
+        try:
+            self._restore_composition(states,active_index)
+            self.grid_check.setChecked(bool(view.get('grid',True))); self.snap_check.setChecked(bool(view.get('snap',False))); self.grid_spin.setValue(spacing); self.set_canvas_tone(tone)
+            self.canvas_tone_slider.blockSignals(True); self.canvas_tone_slider.setValue(tone); self.canvas_tone_slider.blockSignals(False)
+            self.project_path=path; self._history=[]; self._history_index=-1; self._history_last=None
+        finally:
+            self._history_restoring=False
+        self._project_generation+=1
+        self._capture_history(force=True)
+        if recovered:self._saved_document_signature=None
+        else:self._mark_saved_state()
+
+    def refresh_recent_projects(self):
+        paths=self.settings.value('recent_projects',[],type=list)
+        self.recent_projects.blockSignals(True); self.recent_projects.clear(); self.recent_projects.addItem('RECENT PROJECTS')
+        for path in paths: self.recent_projects.addItem(str(path),str(path))
+        self.recent_projects.blockSignals(False)
+
+    def add_recent_project(self,path):
+        path=str(Path(path).absolute())
+        paths=[str(p) for p in self.settings.value('recent_projects',[],type=list) if os.path.normcase(str(p))!=os.path.normcase(path)]
+        self.settings.setValue('recent_projects',([path]+paths)[:10]); self.settings.sync()
+        if self.settings.status()!=QSettings.NoError:
+            QMessageBox.warning(self,'RECENT PROJECTS','Could not save the recent project list.')
+        self.refresh_recent_projects()
+
+    def open_recent_project(self,index):
+        path=self.recent_projects.itemData(index); self.recent_projects.setCurrentIndex(0)
+        if path and self._confirm_discard_or_save(): self._open_project_path(path)
 
     def setup_history_and_telemetry(self):
         self.item.setSelected(True)
         self._capture_history(force=True)
         self.history_timer = QTimer(self)
         self.history_timer.timeout.connect(self._history_tick)
-        self.history_timer.start(250)
+        self.history_timer.start(500)
         self.telemetry_timer = QTimer(self)
         self.telemetry_timer.timeout.connect(self.update_telemetry)
-        self.telemetry_timer.start(80)
+        self.telemetry_timer.start(250)
         self.update_history_buttons()
         self.update_telemetry(); self._mark_saved_state()
 
@@ -1490,7 +2303,7 @@ class Main(QMainWindow):
 
     def _capture_history(self, force=False):
         state = self._state_snapshot()
-        if not force and state == self._history_last:
+        if state == self._history_last:
             return
         if self._history_index < len(self._history) - 1:
             self._history = self._history[:self._history_index + 1]
@@ -1511,6 +2324,7 @@ class Main(QMainWindow):
         self.update_history_buttons()
 
     def undo(self):
+        self._capture_history()
         if self._history_index > 0:
             self._history_index -= 1
             self._restore_history_state(self._history[self._history_index])
@@ -1546,7 +2360,7 @@ class Main(QMainWindow):
 
     def _document_signature(self):
         # Artwork/document state only. View controls are intentionally transient and do not prompt.
-        return json.dumps({'objects':[obj.snapshot() for obj in self.objects]},sort_keys=True,separators=(',',':'))
+        return [obj.snapshot() for obj in self.objects]
     def _mark_saved_state(self): self._saved_document_signature=self._document_signature()
     def _document_is_dirty(self): return getattr(self,'_saved_document_signature',None)!=self._document_signature()
     def _confirm_discard_or_save(self):
@@ -1562,7 +2376,7 @@ class Main(QMainWindow):
             return bool(self.save_project_as())
         return False
     def project_data(self):
-        return {'format':'Go!LoGo Project','version':'0.0.13','objects':[obj.snapshot() for obj in self.objects],'active_object':self.objects.index(self.active_object),'view':{'grid':self.grid_check.isChecked(),'snap':self.snap_check.isChecked(),'grid_spacing':self.grid_spin.value(),'canvas_tone':getattr(self.m,'canvas_tone',0)}}
+        return pack_project_assets({'format':'Go!LoGo Project','objects':[obj.snapshot() for obj in self.objects],'active_object':self.objects.index(self.active_object),'view':{'grid':self.grid_check.isChecked(),'snap':self.snap_check.isChecked(),'grid_spacing':self.grid_spin.value(),'canvas_tone':getattr(self.m,'canvas_tone',0)}})
 
     def save_project(self):
         if not self.project_path: return self.save_project_as()
@@ -1574,21 +2388,71 @@ class Main(QMainWindow):
         if self._write_project(path): self.project_path=path; return True
         return False
     def _write_project(self,path):
-        target=Path(path); temp=target.with_name(target.name+'.tmp')
         try:
-            payload=json.dumps(self.project_data(),indent=2)
-            with open(temp,'w',encoding='utf-8',newline='\n') as handle:
-                handle.write(payload); handle.flush(); os.fsync(handle.fileno())
-            os.replace(temp,target)
-            self._mark_saved_state(); self.statusBar().showMessage(f'SAVED  /  {path}',5000); return True
-        except Exception as exc:
-            try:
-                if temp.exists(): temp.unlink()
-            except Exception: pass
+            atomic_write(path,json.dumps(self.project_data(),indent=2))
+            self._mark_saved_state(); self._clear_recovery(); self.add_recent_project(path)
+            self.statusBar().showMessage(f'SAVED  /  {path}',5000); return True
+        except (OSError,ValueError,TypeError) as exc:
             QMessageBox.critical(self,'SAVE FAILED',str(exc)); return False
 
+    def autosave(self):
+        if not self._document_is_dirty(): return True
+        try:
+            self.recovery_path.parent.mkdir(parents=True,exist_ok=True)
+            if self._recovery_lock is None:
+                lock=QLockFile(str(self.recovery_path)+'.lock')
+                if not lock.tryLock(0): raise OSError('Could not lock recovery file.')
+                self._recovery_lock=lock
+            data=self.project_data(); data['recovery_source']=self.project_path
+            atomic_write(self.recovery_path,json.dumps(data))
+            self.statusBar().showMessage('RECOVERY CHECKPOINT SAVED',3000); return True
+        except (OSError,ValueError,TypeError) as exc:
+            self.statusBar().showMessage(f'AUTOSAVE FAILED: {exc}',10000); return False
+
+    def _clear_recovery(self):
+        try:
+            self.recovery_path.unlink(missing_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self,'RECOVERY CLEANUP FAILED',f'Could not remove recovery checkpoint: {exc}')
+            return False
+        finally:
+            if self._recovery_lock is not None:
+                self._recovery_lock.unlock(); self._recovery_lock=None
+        return True
+
+    def offer_recovery(self):
+        directory=self.recovery_path.parent
+        if not directory.exists():return
+        try:
+            candidates=sorted(directory.glob('*.gologo'),key=lambda p:p.stat().st_mtime,reverse=True)
+            for path in candidates:
+                if path==self.recovery_path:continue
+                lock=QLockFile(str(path)+'.lock')
+                if not lock.tryLock(0):continue
+                try:
+                    answer=QMessageBox.question(self,'RECOVER WORK',f'A recovery checkpoint was found:\n{path}\n\nRecover it?',QMessageBox.Yes|QMessageBox.No,QMessageBox.Yes)
+                    if answer!=QMessageBox.Yes:return
+                    data=json.loads(path.read_text(encoding='utf-8'))
+                    source=data.get('recovery_source') if isinstance(data,dict) else None
+                    self._load_project_data(data,source if isinstance(source,str) else None,recovered=True)
+                    if self.autosave():
+                        path.unlink()
+                    else:
+                        QMessageBox.warning(self,'RECOVERY CHECKPOINT','Recovered work is open, but its new checkpoint could not be saved. The original checkpoint was retained.')
+                    self.statusBar().showMessage('RECOVERED UNSAVED WORK',5000)
+                    return
+                finally:
+                    lock.unlock()
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            QMessageBox.warning(self,'RECOVERY FAILED',str(exc))
+
     def closeEvent(self,event):
-        if self._confirm_discard_or_save(): event.accept()
+        if self._psd_import_pending:
+            self.statusBar().showMessage('Wait for the PSD import to finish or cancel it before closing.',5000); event.ignore(); return
+        if self._export_pending:
+            self.statusBar().showMessage('Wait for the export to finish or cancel it before closing.',5000); event.ignore(); return
+        if self._confirm_discard_or_save():
+            self._clear_recovery(); event.accept()
         else: event.ignore()
     def toggle_grid(self,on):
         for item in self.grid_items: item.setVisible(on)
@@ -1635,7 +2499,7 @@ class Main(QMainWindow):
         for item in getattr(self,'grid_items',[]):
             state['grid'].append((item,item.isVisible()))
             item.setVisible(False)
-        self.scene.update(); QApplication.processEvents()
+        self.scene.update()
         return state
     def _restore_export_extras(self,state):
         for model,was_exporting in state.get('models',[]): model.exporting=was_exporting
@@ -1646,23 +2510,15 @@ class Main(QMainWindow):
         self.scene.update()
     def _trim_transparent_image(self,image):
         if image.isNull():return image,False
-        rgba=image.convertToFormat(QImage.Format_RGBA8888)
-        w,h=rgba.width(),rgba.height(); stride=rgba.bytesPerLine(); bits=rgba.constBits(); data=memoryview(bits)
-        left=w; top=h; right=-1; bottom=-1
-        # Scan alpha only. RGBA8888 guarantees alpha is byte 3 for each pixel.
-        for y in range(h):
-            row=y*stride
-            for x in range(w):
-                if data[row+x*4+3]:
-                    if x<left:left=x
-                    if x>right:right=x
-                    if y<top:top=y
-                    if y>bottom:bottom=y
+        left,top,right,bottom=alpha_bounds(image)
         if right<left or bottom<top:return image,False
-        pad=max(2,round(min(w,h)*.006)); left=max(0,left-pad); top=max(0,top-pad); right=min(w-1,right+pad); bottom=min(h-1,bottom+pad)
+        w,h=image.width(),image.height(); pad=max(2,round(min(w,h)*.006)); left=max(0,left-pad); top=max(0,top-pad); right=min(w-1,right+pad); bottom=min(h-1,bottom+pad)
         return image.copy(left,top,right-left+1,bottom-top+1),True
 
-    def _render_export_image(self,requested_scale=1):
+    def _alpha_bounds(self,rgba):
+        return alpha_bounds(rgba)
+
+    def _export_geometry(self,requested_scale=1,scene_rect=None):
         # Render the stable design canvas first, then trim its alpha. Projective
         # item transforms can make sceneBoundingRect approach infinity when a
         # perspective denominator crosses zero; using those bounds made valid
@@ -1670,12 +2526,16 @@ class Main(QMainWindow):
         # The design canvas is owned by QGraphicsView via setSceneRect().
         # QGraphicsScene.sceneRect() auto-expands from item bounds and can become
         # pathological with projective transforms, so it is not the canvas.
-        rect=QRectF(self.view.sceneRect())
+        rect=QRectF(scene_rect if scene_rect is not None else self.view.sceneRect())
         if not rect.isValid() or rect.isEmpty():rect=QRectF(-500,-350,1000,700)
         scale=max(1,float(requested_scale)); raw_w=max(1,round(rect.width()*scale)); raw_h=max(1,round(rect.height()*scale))
         max_side=16384; max_pixels=80_000_000
         factor=min(1.0,max_side/raw_w,max_side/raw_h,math.sqrt(max_pixels/max(1,raw_w*raw_h)))
         w=max(1,round(raw_w*factor)); h=max(1,round(raw_h*factor))
+        return rect,w,h,factor
+
+    def _render_export_image_raw(self,requested_scale=1,scene_rect=None):
+        rect,w,h,factor=self._export_geometry(requested_scale,scene_rect)
         image=QImage(w,h,QImage.Format_ARGB32_Premultiplied)
         if image.isNull():raise MemoryError(f'Could not allocate the export image ({w} x {h} pixels).')
         image.fill(Qt.transparent); state=self._hide_export_extras(); painter=QPainter()
@@ -1686,52 +2546,125 @@ class Main(QMainWindow):
         finally:
             if painter.isActive():painter.end()
             self._restore_export_extras(state)
-        trim_enabled=bool(getattr(self,'trim_check',None) and self.trim_check.isChecked())
-        if trim_enabled:image,has_content=self._trim_transparent_image(image)
-        else:
-            alpha=image.convertToFormat(QImage.Format_RGBA8888); data=memoryview(alpha.constBits()); stride=alpha.bytesPerLine()
-            has_content=any(data[y*stride+x*4+3] for y in range(alpha.height()) for x in range(alpha.width()))
-        # Detect a blank result here instead of silently writing a transparent file.
-        if not has_content:raise RuntimeError('The export render was transparent. Try RESET VIEW, then export again.')
+        return image,factor
+
+    def _render_export_image(self,requested_scale=1):
+        image,factor=self._render_export_image_raw(requested_scale,self.export_crop)
+        image=prepare_export_image(image,self.trim_check.isChecked())
         return image,image.width(),image.height(),factor
+
+    def _render_psd_layers(self,requested_scale=1):
+        rect,w,h,factor=self._export_geometry(requested_scale,self.export_crop)
+        state=self._hide_export_extras(); visibility=[(obj.item,obj.item.isVisible()) for obj in self.objects]
+        layers=[]; total_pixels=0
+        try:
+            for item,_ in visibility:item.setVisible(False)
+            for obj in self.objects:
+                obj.item.setVisible(True)
+                bounds=obj.item.sceneBoundingRect().united(obj.item.mapToScene(obj.item.childrenBoundingRect()).boundingRect()).intersected(rect)
+                if bounds.isEmpty():
+                    layer=QImage(1,1,QImage.Format_ARGB32_Premultiplied); layer.fill(Qt.transparent); x0=y0=0
+                else:
+                    x0=max(0,math.floor((bounds.left()-rect.left())*w/rect.width())-2)
+                    y0=max(0,math.floor((bounds.top()-rect.top())*h/rect.height())-2)
+                    x1=min(w,math.ceil((bounds.right()-rect.left())*w/rect.width())+2)
+                    y1=min(h,math.ceil((bounds.bottom()-rect.top())*h/rect.height())+2)
+                    lw=max(1,x1-x0); lh=max(1,y1-y0); total_pixels+=lw*lh
+                    if total_pixels>120_000_000:raise MemoryError('PSD layers are too large to render together. Reduce the export scale or crop.')
+                    layer=QImage(lw,lh,QImage.Format_ARGB32_Premultiplied)
+                    if layer.isNull():raise MemoryError(f'Could not allocate PSD layer ({lw} x {lh} pixels).')
+                    layer.fill(Qt.transparent)
+                    source=QRectF(rect.left()+x0*rect.width()/w,rect.top()+y0*rect.height()/h,lw*rect.width()/w,lh*rect.height()/h)
+                    painter=QPainter(layer)
+                    if not painter.isActive():raise RuntimeError('Could not render a PSD layer.')
+                    try:
+                        painter.setRenderHints(QPainter.Antialiasing|QPainter.TextAntialiasing|QPainter.SmoothPixmapTransform)
+                        self.scene.render(painter,QRectF(0,0,lw,lh),source,Qt.IgnoreAspectRatio)
+                    finally:painter.end()
+                layers.append((obj.name,obj.visible,layer,x0,y0))
+                obj.item.setVisible(False)
+        finally:
+            for item,was_visible in visibility:item.setVisible(was_visible)
+            self._restore_export_extras(state)
+        return layers,QSize(w,h),factor
+
+    def preview_export(self):
+        if self._export_pending:
+            self.statusBar().showMessage('Wait for the current export to finish.',3000); return
+        try:
+            image,_=self._render_export_image_raw(1)
+            scene=self.view.sceneRect(); crop=self.export_crop or scene
+            x=round((crop.left()-scene.left())*image.width()/scene.width()); y=round((crop.top()-scene.top())*image.height()/scene.height())
+            width=round(crop.width()*image.width()/scene.width()); height=round(crop.height()*image.height()/scene.height())
+            dialog=ExportPreviewDialog(image,QRect(x,y,width,height),self)
+            if dialog.exec()!=QDialog.Accepted:return
+            selected=dialog.preview.crop
+            self.export_crop=QRectF(scene.left()+selected.x()*scene.width()/image.width(),scene.top()+selected.y()*scene.height()/image.height(),selected.width()*scene.width()/image.width(),selected.height()*scene.height()/image.height())
+            self.statusBar().showMessage(f'EXPORT CROP  /  {selected.width()} x {selected.height()} canvas pixels',5000)
+        except (ValueError,RuntimeError,MemoryError) as exc:
+            QMessageBox.critical(self,'PREVIEW FAILED',str(exc))
 
     def export_png(self):
         path,_=QFileDialog.getSaveFileName(self,'Export Transparent PNG','GoLoGo.png','PNG Image (*.png)')
         if not path:return
         if not path.lower().endswith('.png'):path+='.png'
-        try:
-            image,w,h,factor=self._render_export_image(self.export_scale.value())
-            if not image.save(path,'PNG'):
-                raise IOError('Qt could not write the PNG file.')
-            note='' if factor>=.999 else f'  /  SAFELY SCALED TO {w} x {h}'
-            self.statusBar().showMessage(f'PNG EXPORTED  /  {path}{note}',6000)
-        except Exception as exc:
-            QMessageBox.critical(self,'EXPORT FAILED',str(exc))
+        self._start_export(path,'PNG')
+
+    def export_jpeg(self):
+        path,_=QFileDialog.getSaveFileName(self,'Export JPEG','GoLoGo.jpg','JPEG Image (*.jpg *.jpeg)')
+        if not path:return
+        if not path.lower().endswith(('.jpg','.jpeg')):path+='.jpg'
+        background=QColorDialog.getColor(QColor('white'),self,'JPEG background color')
+        if background.isValid():self._start_export(path,'JPEG',background)
 
     def export_svg(self):
         path,_=QFileDialog.getSaveFileName(self,'Export Flattened SVG','GoLoGo.svg','SVG Image (*.svg)')
         if not path:return
         if not path.lower().endswith('.svg'):path+='.svg'
+        self._start_export(path,'SVG')
+
+    def export_psd(self):
+        path,_=QFileDialog.getSaveFileName(self,'Export Layered Photoshop File','GoLoGo.psd','Photoshop File (*.psd)')
+        if not path:return
+        if not path.lower().endswith('.psd'):path+='.psd'
+        self._start_export(path,'PSD')
+
+    def _start_export(self,path,kind,background=None):
+        if self._export_pending:
+            self.statusBar().showMessage('An export is already in progress.',3000); return
+        self._export_pending=True
+        self._export_progress=QProgressDialog('Rendering artwork (cannot cancel this step)...',None,0,0,self)
+        self._export_progress.setWindowTitle('EXPORT'); self._export_progress.setWindowModality(Qt.NonModal)
+        self._export_progress.setMinimumDuration(0); self._export_progress.setAutoClose(False); self._export_progress.show()
+        QTimer.singleShot(0,lambda:self._begin_export(path,kind,background))
+
+    def _begin_export(self,path,kind,background=None):
         try:
-            # Complex QPainter effects do not round-trip reliably through SVG Tiny.
-            # Render the authoritative full scene once, then embed that transparent PNG
-            # in an SVG wrapper so Illustrator, browsers, and image viewers agree.
-            image,w,h,factor=self._render_export_image(self.export_scale.value())
-            data=QByteArray(); buffer=QBuffer(data)
-            if not buffer.open(QIODevice.WriteOnly):raise IOError('Could not create the SVG image buffer.')
-            if not image.save(buffer,'PNG'):raise IOError('Could not encode the flattened SVG artwork.')
-            buffer.close(); encoded=bytes(data.toBase64()).decode('ascii')
-            svg=(f'<?xml version="1.0" encoding="UTF-8"?>\n'
-                 f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
-                 f'width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
-                 f'  <title>Go!LoGo flattened export</title>\n'
-                 f'  <image width="{w}" height="{h}" href="data:image/png;base64,{encoded}" '
-                 f'xlink:href="data:image/png;base64,{encoded}"/>\n</svg>\n')
-            Path(path).write_text(svg,encoding='utf-8')
-            note='' if factor>=.999 else f'  /  SAFELY SCALED TO {w} x {h}'
-            self.statusBar().showMessage(f'SVG EXPORTED  /  FLATTENED APPEARANCE-PRESERVING{note}',6000)
+            if kind=='PSD':
+                layers,size,factor=self._render_psd_layers(self.export_scale.value()); image=None
+            else:
+                image,factor=self._render_export_image_raw(self.export_scale.value(),self.export_crop); layers=None; size=None
+            self._export_worker=ExportWorker(image,path,kind,self.trim_check.isChecked(),factor,self,layers,size,background)
+            self._export_progress.setLabelText('Trimming and encoding artwork...')
+            self._export_progress.setCancelButton(QPushButton('Cancel'))
+            self._export_progress.canceled.connect(self._export_worker.cancel)
+            self._export_worker.result.connect(lambda status,message,w,h,scale:self._export_result(path,kind,status,message,w,h,scale))
+            self._export_worker.finished.connect(self._export_finished)
+            self._export_worker.start()
         except Exception as exc:
-            QMessageBox.critical(self,'EXPORT FAILED',str(exc))
+            self._export_pending=False; self._export_progress.close(); QMessageBox.critical(self,'EXPORT FAILED',str(exc))
+
+    def _export_result(self,path,kind,status,message,w,h,factor):
+        if status=='error': QMessageBox.critical(self,'EXPORT FAILED',message)
+        elif status=='cancelled': self.statusBar().showMessage('EXPORT CANCELLED',5000)
+        else:
+            note='' if factor>=.999 else f'  /  SAFELY SCALED TO {w} x {h}'
+            self.statusBar().showMessage(f'{kind} EXPORTED  /  {path}{note}',6000)
+
+    def _export_finished(self):
+        worker=self._export_worker; self._export_worker=None; self._export_pending=False
+        self._export_progress.close()
+        if worker:worker.deleteLater()
 
     def apply_screen_aware_layout(self):
         screen=self.screen() or QApplication.primaryScreen()
@@ -1747,11 +2680,11 @@ class Main(QMainWindow):
         self.item.update()
         if self.extrude_item:self.extrude_item.update()
         if self.edge_overlay:self.edge_overlay.update()
-        self.scene.update()
 
 if __name__=='__main__':
     app=QApplication(sys.argv)
     w=Main()
     w.showMaximized()
     QTimer.singleShot(0,w.apply_screen_aware_layout)
+    QTimer.singleShot(0,w.offer_recovery)
     sys.exit(app.exec())
