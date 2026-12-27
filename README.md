@@ -1,5 +1,8 @@
 # GoLoGo 0.0.8
 
+<img width="1474" height="932" alt="image" src="https://github.com/user-attachments/assets/982f6e8b-dc95-4a70-a905-0084284d3b57" />
+
+
 GoLoGo is a playful Windows logo and text-effects application built with Python and PySide6. It is designed for fast visual experimentation: make text, stack objects, import transparent images, transform the composition, and explore materials and effects without turning the workflow into a full graphics suite.
 
 ## What's New in 0.0.8
